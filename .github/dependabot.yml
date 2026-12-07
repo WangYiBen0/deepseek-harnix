@@ -1,0 +1,15 @@
+# Keep the action pins in .github/workflows current.
+#
+# Dependabot deliberately does NOT cover this repository's flake.lock: it has
+# no Nix ecosystem, so the file is invisible to it. That pin is refreshed by
+# .github/workflows/update-flake-lock.yml instead — the two mechanisms split
+# the automation between them, they are not alternatives.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # No grouping: at four pinned actions, one pull request per bump keeps a
+    # regression bisectable to the single update that caused it.
+    open-pull-requests-limit: 5

@@ -18,8 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v31.11.5
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Evaluate all outputs, every declared system
@@ -52,8 +52,8 @@ jobs:
     needs: eval
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v31.11.5
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       # aarch64-linux is built natively by `checks-aarch64` and is still
@@ -86,8 +86,8 @@ jobs:
     needs: eval
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v31.11.5
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - name: End-to-end plugin check (builds deepseek-harness)
@@ -123,8 +123,8 @@ jobs:
     needs: eval
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v31.11.5
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - name: End-to-end plugin check (builds deepseek-harness)
@@ -141,3 +141,26 @@ jobs:
           nix build -L \
             .#packages.aarch64-linux.deepseek-harness-git.src \
             .#packages.aarch64-linux.deepseek-harness-git.pnpmDeps
+
+  # The workflow actions are pinned twice: the floating `@vX` tags in the
+  # workflow files and `actions.lock`, which freezes what each tag resolved to
+  # (exact version, commit, repository). Verify the pair in CI: a lock that
+  # drifted from the workflows — or an action ref edited by hand — fails here
+  # instead of shipping a supply-chain surprise.
+  actions-lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      # Stock gh has no `actions-lock` command: the extension must be
+      # installed first, pinned to the version the lock was generated with.
+      # `repo@tag` is not install syntax - gh reads the whole string as the
+      # repository name - so the pin goes through --pin.
+      - name: Install the gh-actions-lock extension
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh extension install github/gh-actions-lock --pin v0.5.1
+      - name: Verify the workflow actions are locked
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh actions-lock --verify
