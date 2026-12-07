@@ -185,6 +185,13 @@ $ nix run github:WangYiBen0/deepseek-harnix#update-plugin-lock -- \
     --declarations ./my-plugins.nix --lock ./plugins.lock.json
 ```
 
+变动不多时，重新生成是很便宜的：lock 会记录每个被追踪插件的 lockfile
+字节与 fetcher 工具版本的指纹，只要指纹一致，已记录的依赖 store hash
+就直接复用，不再触发任何构建——分支头动了但依赖没动的插件，几秒钟即可
+重新钉住。`--jobs N`（默认 4）让确实需要的探测并行执行，`--only a,b`
+把本次运行限制在指定插件上，`--refetch-dep-hashes` 则无视指纹、全部
+重新推导。
+
 再把整个集合变成 `pluginList`：
 
 ```nix

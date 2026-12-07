@@ -194,6 +194,14 @@ $ nix run github:WangYiBen0/deepseek-harnix#update-plugin-lock -- \
     --declarations ./my-plugins.nix --lock ./plugins.lock.json
 ```
 
+Regeneration is cheap when little moved: the lock records a fingerprint of
+each tracked plugin's lockfile bytes and of the fetchers' tool versions, and
+while it matches, recorded dependency-store hashes are reused without any
+build — a branch head that moved without touching dependencies re-pins in
+seconds. `--jobs N` (default 4) runs the probes that *are* needed side by
+side, `--only a,b` limits a run to named plugins, and
+`--refetch-dep-hashes` ignores the fingerprints and re-derives everything.
+
 And turn the whole set into a `pluginList`:
 
 ```nix

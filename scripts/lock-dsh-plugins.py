@@ -36,19 +36,28 @@ Per declaration:
 
 A dependency-store hash is not a value one can just fetch: it is the answer to
 a build with a deliberately wrong hash, which Nix reports as `got: sha256-…`.
-This script performs that build per plugin, which is why nobody copies digests
-out of build logs by hand any more.
+This script performs that build — but only when it must: the lock records a
+fingerprint of every input the hash depends on (the lockfile bytes, the
+tool versions of the fetchers), and while the fingerprint matches, recorded
+hashes are reused without any build. A tracked plugin whose HEAD moved without
+ touching its dependencies re-pins in seconds. When a probe is needed, `--jobs`
+runs several side by side, and a `nestedPnpmDir` plugin's nested store and
+outer workspace are broken in one shared build instead of two. Nobody copies
+digests out of build logs by hand any more.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -65,9 +74,18 @@ GOT = re.compile(r"got:\s+(sha256-[A-Za-z0-9+/=]+)")
 DEP_HASHES = ("npmDepsHash", "pnpmDepsHash", "yarnDepsHash", "nestedPnpmDepsHash")
 NPM_LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock")
 
+# Set by --refetch-dep-hashes: ignore recorded lockfile fingerprints and
+# re-derive every dependency-store hash even when nothing seems to have moved.
+REFETCH_DEP_HASHES = False
+
+
+# Parallel dep-hash probes log from several threads; keep lines whole.
+_say_lock = threading.Lock()
+
 
 def say(*args: object) -> None:
-    print(*args, file=sys.stderr)
+    with _say_lock:
+        print(*args, file=sys.stderr)
 
 
 def nix(*args: str, impure: bool = False) -> subprocess.CompletedProcess[str]:
@@ -355,24 +373,22 @@ NO_DEPS = object()   # the build succeeded: no fetcher, nothing to pin
 DEP_FAILED = object()  # the build failed without naming a hash
 
 
-def dep_hash(
-    key: str, entry: dict, known: dict[str, dict], node_bin: str,
+def run_dep_build(
+    key: str, entry: dict, node_bin: str,
     declarations_path: Path, strip: tuple = None,
-) -> object:
-    """Learn a dependency-store hash from a build with a deliberately wrong one.
+) -> tuple[int, str, str]:
+    """One `nix build` with this key's dependency hashes deliberately wrong.
 
-    Only *this* key's hashes are stubbed; every other entry keeps what the lock
-    already says. With several fetchers in one build the last `got:` line is
-    otherwise some unrelated hash, which silently writes a wrong pin.
-
-    Returns the SRI hash, {NO_DEPS} when the build succeeded (so the plugin
-    installs nothing and needs no dependency pin), or {DEP_FAILED} when it
-    failed for a reason that is not a hash mismatch.
+    Only the hash fields in `strip` are removed from the stub entry; every
+    other field of the entry — including hashes to keep, such as a nested
+    store's — stays as passed in. The stub carries only this plugin: the
+    probe expression selects exactly `.key`, and the builders evaluate
+    nothing else. Returns (exit code, stdout, stderr).
     """
     stub_entry = {k: v for k, v in entry.items() if k not in (strip or DEP_HASHES)}
     stub = {
         "version": 1,
-        "plugins": {**known, key: stub_entry},
+        "plugins": {key: stub_entry},
     }
     # Next to the real lock, not in /tmp: a generated `npmLockfile` resolves
     # as `<lock dir>/plugin-locks/…` (mkDshPlugin joins it onto the lock's
@@ -402,59 +418,108 @@ def dep_hash(
     try:
         proc = subprocess.run(
             ["nix", "--extra-experimental-features", "nix-command flakes",
-             "build", "-L", "--no-link", "--impure", "--expr", expr],
+             "build", "-L", "--no-link", "--keep-going", "--impure",
+             "--expr", expr],
             capture_output=True,
             text=True,
             env=env,
         )
     finally:
         os.unlink(stub_path)
-    if proc.returncode == 0:
-        return NO_DEPS
-    found = GOT.findall(proc.stdout + proc.stderr)
-    if found:
-        return found[-1]
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _write_dep_fail_log(key: str, out: str, err: str) -> None:
     # A failure here is a puzzle for whoever runs this next; a last-line
     # summary is not enough to solve it. Keep the whole build log next to the
     # lock and say where it went.
     log = LOCK.parent / f".{key}.dep-fail.log"
-    log.write_text(proc.stdout + proc.stderr)
+    log.write_text(out + err)
     say(f"  ! {key}: build failed without naming a hash; full log: {log}")
-    say("    " + (proc.stderr.strip().splitlines() or ["(no output)"])[-1])
-def nested_dep_hash(key: str, tree: Path, nested_dir: str) -> object:
-    """Learn the nested workspace's offline-store hash by probing it directly.
+    say("    " + (err.strip().splitlines() or ["(no output)"])[-1])
 
-    A `nestedPnpmDir` workspace (a vendored git submodule with its own
-    lockfile) is a second, independent fetchPnpmDeps beside the outer store.
-    The combined stub build cannot tell their failures apart — whichever
-    fetcher dies last answers for both — so this pointed wrong-hash trick
-    aims straight at the nested tree: exactly one fetcher, exactly one
-    `got:` line.
 
-    Returns the SRI hash, or DEP_FAILED when the build died for a non-hash
-    reason (full log kept next to the lock).
+def dep_hash(
+    key: str, entry: dict, node_bin: str,
+    declarations_path: Path, strip: tuple = None,
+) -> object:
+    """Learn a dependency-store hash from a build with a deliberately wrong one.
+
+    The probe builds exactly this plugin against a stub lock, so no other
+    entry is involved. With several fetchers in one build the last `got:`
+    line is otherwise some unrelated hash, which silently writes a wrong pin.
+
+    Returns the SRI hash, {NO_DEPS} when the build succeeded (so the plugin
+    installs nothing and needs no dependency pin), or {DEP_FAILED} when it
+    failed for a reason that is not a hash mismatch.
     """
-    expr = (
-        'let f = builtins.getFlake "path:' + str(FLAKE) + '";'
-        " pkgs = f.inputs.nixpkgs.legacyPackages.${builtins.currentSystem}; in"
-        " pkgs.fetchPnpmDeps {"
-        ' pname = "dsh-plugin-' + key + '-nested-store";'
-        ' version = "0";'
-        ' src = /. + "' + str(tree) + '" + "/' + nested_dir + '";'
-        " pnpm = pkgs.pnpm_11; fetcherVersion = 4;"
-        " hash = pkgs.lib.fakeHash; }"
-    )
-    proc = nix("build", "-L", "--no-link", "--impure", "--expr", expr)
-    found = GOT.findall(proc.stdout + proc.stderr)
-    if not found:
-        log = LOCK.parent / f".{key}.nested-dep-fail.log"
-        log.write_text(proc.stdout + proc.stderr)
-        say(f"  ! {key}: nested store probe failed; full log: {log}")
-        say("    " + (proc.stderr.strip().splitlines() or ["(no output)"])[-1])
-        return DEP_FAILED
-    return found[-1]
+    rc, out, err = run_dep_build(key, entry, node_bin, declarations_path, strip)
+    if rc == 0:
+        return NO_DEPS
+    found = GOT.findall(out + err)
+    if found:
+        return found[-1]
+    _write_dep_fail_log(key, out, err)
+    return DEP_FAILED
 
 
+_FETCHER_VERSIONS: dict | None = None
+
+
+def fetcher_versions() -> dict:
+    """The tools the dependency fetchers run, plus lib.fakeHash for probes.
+
+    A store hash is a function of the lockfile content AND the versions of
+    the package managers that materialize it. Both are recorded next to the
+    hashes, so the build-free reuse path can tell a dependency change from a
+    nixpkgs bump: when they differ, reuse is refused and the hashes are
+    probed again.
+    """
+    global _FETCHER_VERSIONS
+    if _FETCHER_VERSIONS is None:
+        proc = nix(
+            "eval", "--raw", "--expr",
+            # currentSystem + an unlocked path flake: impure by construction.
+            'let f = builtins.getFlake "path:' + str(FLAKE) + '";'
+            " pkgs = f.inputs.nixpkgs.legacyPackages.${builtins.currentSystem}; in"
+            " builtins.toJSON {"
+            " pnpm = pkgs.pnpm_11.version;"
+            " node = pkgs.nodejs_24.version;"
+            " fakeHash = pkgs.lib.fakeHash; }",
+            impure=True,
+        )
+        if proc.returncode != 0:
+            sys.exit(f"cannot resolve fetcher versions:\n{proc.stderr}")
+        _FETCHER_VERSIONS = json.loads(proc.stdout)
+    return _FETCHER_VERSIONS
+
+
+def fetcher_fingerprint() -> dict:
+    """The recorded shape of fetcher_versions() — no probe-only fields."""
+    return {k: v for k, v in fetcher_versions().items() if k != "fakeHash"}
+
+
+_DRV = re.compile(r"fixed-output derivation '([^']+\.drv)'")
+
+
+def got_by_drv(log: str) -> dict[str, str]:
+    """Pair every failing fixed-output derivation with its `got:` hash.
+
+    Nix names the derivation first and prints the hash it produced below.
+    When one build deliberately breaks several fetchers at once, this pairing
+    — not the last `got:` line — is what tells the pins apart.
+    """
+    found: dict[str, str] = {}
+    current = None
+    for line in log.splitlines():
+        m = _DRV.search(line)
+        if m:
+            current = m.group(1)
+            continue
+        g = GOT.search(line)
+        if g and current:
+            found[current] = g.group(1)
+    return found
 def node_bin() -> str:
     proc = nix(
         "build",
@@ -516,9 +581,10 @@ def github_entry(
     the version the tree's `package.json` carries and the dependency hash.
 
     This is the plugin analogue of `pkgs/git.json`: a regeneration, not an
-    edit, moves the pin. The dependency hash is recomputed on every run when
-    the tree ships a lockfile — the ref is a moving target, so yesterday's
-    hash is not evidence.
+    edit, moves the pin. The dependency hashes are re-derived whenever the
+    tree's lockfiles or the fetcher tool versions change — the lock records a
+    fingerprint of both, so a HEAD that moved without touching dependencies
+    re-pins without a build, while yesterday's hash is never taken on faith.
     """
     gh = normalize_github(decl["github"])
     base = f"https://github.com/{gh['owner']}/{gh['repo']}"
@@ -527,8 +593,9 @@ def github_entry(
     entry: dict = {"rev": rev}
 
     # Fast path: if an existing lock entry matches the resolved rev, reuse it
-    # (skip the tree hash probe and all dep-hash work).
-    old = known.get(key) if known else None
+    # (skip the tree hash probe and all dep-hash work). Callers pass this
+    # key's existing entry, not the whole plugins map.
+    old = known
     # The fast path only holds when the old entry pins everything the
     # declaration needs — a nestedPnpmDir added since the last run still
     # needs its store probed.
@@ -536,6 +603,11 @@ def github_entry(
         old
         and old.get("rev") == rev
         and (not decl.get("nestedPnpmDir") or "nestedPnpmDepsHash" in old)
+        # Same rev means the same tree — but a nixpkgs bump can change what
+        # the fetchers produce from it, so only entries probed under the
+        # current tool versions are safe to hand on unexamined.
+        and old.get("fetcherVersions") == fetcher_fingerprint()
+        and not REFETCH_DEP_HASHES
     ):
         say(f"  {key}: rev unchanged ({rev[:7]}), reusing lock entry")
         return old
@@ -610,40 +682,92 @@ def github_entry(
             "them from — ship one upstream, or vendor the tree with a "
             "`source` declaration and a lockfile of your own."
         )
-    # A `nestedPnpmDir` declaration names a workspace the plugin's own build
-    # installs offline (a vendored git submodule with its own lockfile, as
-    # dsh-TUI's vendor/dsh-std). Probe that store directly: it is a second,
-    # independent fetchPnpmDeps, and a combined stub build cannot tell whose
-    # `got:` line it just printed. dsh-plugins.nix rebuilds exactly this
-    # fetcher from the pinned hash.
     nd = decl.get("nestedPnpmDir")
+    if nd and not (tree / nd / "pnpm-lock.yaml").is_file():
+        sys.exit(
+            f"{key}: nestedPnpmDir {nd!r} ships no pnpm-lock.yaml; the "
+            "build's nested offline install would have nothing to resolve."
+        )
+
+    # A store hash is a function of the lockfile content and the fetcher tool
+    # versions, so fingerprint exactly those. When the fingerprint matches the
+    # recorded one, the pinned hashes are still true — reuse them without any
+    # build. This is the common case for a plugin tracking a HEAD that moved
+    # without touching dependencies, and it is what keeps regeneration cheap.
+    lock_hashes: dict = {}
+    for lock in locks:
+        p = tree / lock
+        if p.is_file():
+            lock_hashes[lock] = hashlib.sha256(p.read_bytes()).hexdigest()
     if nd:
-        if not (tree / nd / "pnpm-lock.yaml").is_file():
-            sys.exit(
-                f"{key}: nestedPnpmDir {nd!r} ships no pnpm-lock.yaml; the "
-                "build's nested offline install would have nothing to resolve."
-            )
-        if node is not None:
-            found = nested_dep_hash(key, tree, nd)
-            if found is DEP_FAILED:
-                sys.exit(f"{key}: could not determine its nested-store hash")
-            entry["nestedPnpmDepsHash"] = found
+        lock_hashes[f"{nd}/pnpm-lock.yaml"] = hashlib.sha256(
+            (tree / nd / "pnpm-lock.yaml").read_bytes()
+        ).hexdigest()
+
+    needed = [field for f, field in locks.items() if (tree / f).is_file()]
+    if nd:
+        needed.append("nestedPnpmDepsHash")
+    fingerprint = fetcher_fingerprint()
+    if (
+        not REFETCH_DEP_HASHES
+        and lock_hashes
+        and (old or {}).get("lockHashes") == lock_hashes
+        and (old or {}).get("fetcherVersions") == fingerprint
+        and all(old.get(n) for n in needed)
+    ):
+        for n in needed:
+            entry[n] = old[n]
+        entry["lockHashes"] = lock_hashes
+        entry["fetcherVersions"] = fingerprint
+        say(f"  {key}: lockfiles unchanged, reusing dep hashes (no build)")
+        return entry
 
     if has_lock and node is not None:
-        # With a nested store pinned above, strip only the OUTER fields from
-        # the stub: the nested fetcher then succeeds on its correct hash and
-        # the only mismatching one reports its `got:` here.
-        strip = (
-            tuple(h for h in DEP_HASHES if h != "nestedPnpmDepsHash")
-            if nd
-            else None
-        )
-        found = dep_hash(key, entry, known or {}, node, declarations_path, strip=strip)
-        if found is DEP_FAILED:
-            sys.exit(f"{key}: could not determine its dependency-store hash")
-        if found is not NO_DEPS:
-            field = next(field for f, field in locks.items() if (tree / f).is_file())
-            entry[field] = found
+        if nd:
+            # One build breaks BOTH fetchers at once — they download in
+            # parallel inside it, which halves the wall time — and the hashes
+            # are attributed by derivation name (got_by_drv). The nested
+            # fetcher cannot even evaluate without a hash in its lock entry,
+            # so the stub carries fakeHash for it and nothing for the outer
+            # one: both fail with a `got:` line each.
+            entry["nestedPnpmDepsHash"] = fetcher_versions()["fakeHash"]
+            outer_field = next(
+                f for f, fl in locks.items() if (tree / f).is_file()
+            )
+            # strip only the OUTER hash: the nested fakeHash above must stay,
+            # or the builders refuse to evaluate at all (no nested pin yet).
+            rc, out, err = run_dep_build(
+                key, entry, node, declarations_path,
+                strip=(outer_field,),
+            )
+            if rc == 0:
+                say(f"  {key}: installs nothing; no dependency hashes to pin")
+            else:
+                pairs = got_by_drv(out + err)
+                nested = [h for d, h in pairs.items() if "nested-store" in d]
+                outer = [
+                    h for d, h in pairs.items()
+                    if "nested-store" not in d
+                    and re.search(r"-(pnpm|npm|yarn)-deps\.drv$", d)
+                ]
+                if len(nested) != 1 or len(outer) != 1:
+                    _write_dep_fail_log(key, out, err)
+                    sys.exit(
+                        f"{key}: could not attribute its dependency-store "
+                        "hashes (nested + outer); full log next to the lock"
+                    )
+                entry["nestedPnpmDepsHash"] = nested[0]
+                entry[outer_field] = outer[0]
+        else:
+            found = dep_hash(key, entry, node, declarations_path)
+            if found is DEP_FAILED:
+                sys.exit(f"{key}: could not determine its dependency-store hash")
+            if found is not NO_DEPS:
+                field = next(f for f, fl in locks.items() if (tree / f).is_file())
+                entry[field] = found
+
+    entry["lockHashes"] = lock_hashes
+    entry["fetcherVersions"] = fingerprint
     return entry
 
 
@@ -657,8 +781,9 @@ def registry_entry(
     entry: dict = {"version": version}
 
     # Fast path: if the lock already pins this exact version, reuse the entry.
-    # Skips the tarball prefetch and all dep-hash work.
-    old = known.get(key) if known else None
+    # Skips the tarball prefetch and all dep-hash work. Callers pass this
+    # key's existing entry, not the whole plugins map.
+    old = known
     if old and old.get("version") == version:
         say(f"  {key}: version unchanged ({version}), reusing lock entry")
         return old
@@ -680,7 +805,7 @@ def registry_entry(
         if generated is not None:
             entry["npmLockfile"] = str(generated.relative_to(LOCK.parent))
     if node is not None:
-        found = dep_hash(key, entry, known or {}, node, declarations_path)
+        found = dep_hash(key, entry, node, declarations_path)
         if found is DEP_FAILED:
             sys.exit(f"{key}: could not determine its dependency-store hash")
         if found is not NO_DEPS:
@@ -700,10 +825,11 @@ def source_entry(
         "package-lock.json": "npmDepsHash",
         "yarn.lock": "yarnDepsHash",
     }
+    # Keep the previous hashes only as a fallback for the probe stub below.
     entry = {k: v for k, v in (known or {}).items() if k in DEP_HASHES}
     has_lock = any((source / f).is_file() for f in locks)
     if has_lock and node is not None and not any(entry.values()):
-        found = dep_hash(key, entry, known or {}, node, declarations_path)
+        found = dep_hash(key, entry, node, declarations_path)
         if found is DEP_FAILED:
             sys.exit(f"{key}: could not determine its dependency-store hash")
         if found is not NO_DEPS:
@@ -730,6 +856,15 @@ def main() -> None:
     parser.add_argument("--flake-root", type=Path, default=FLAKE,
                         help="the flake whose plugin builders the resolution builds "
                              "against (default: this repo)")
+    parser.add_argument("--only", metavar="KEY[,KEY…]", default=None,
+                        help="resolve only these declarations (comma-separated); "
+                             "everything else keeps its lock entry")
+    parser.add_argument("--jobs", type=int, default=None,
+                        help="how many dependency-hash probes to run side by side "
+                             "(default: 4, or DSH_LOCK_JOBS)")
+    parser.add_argument("--refetch-dep-hashes", action="store_true",
+                        help="ignore recorded lockfile fingerprints and re-derive "
+                             "every dependency-store hash")
     args = parser.parse_args()
     # Path defaults anchor to *this checkout* — but under `nix run
     # …#update-plugin-lock` the script file lives in the store, where
@@ -742,7 +877,16 @@ def main() -> None:
     LOCK_DIR = LOCK.parent / "plugin-locks"
     FLAKE = args.flake_root
 
+    global REFETCH_DEP_HASHES
+    REFETCH_DEP_HASHES = args.refetch_dep_hashes
+
     decls = declarations(DECLARATIONS)
+    if args.only:
+        wanted = [k.strip() for k in args.only.split(",") if k.strip()]
+        unknown = [k for k in wanted if k not in decls]
+        if unknown:
+            sys.exit(f"--only: no declaration named {', '.join(unknown)}")
+        decls = {k: d for k, d in decls.items() if k in wanted}
     old = json.loads(LOCK.read_text()) if LOCK.is_file() else {"version": 1, "plugins": {}}
     old_plugins = old.get("plugins", {})
 
@@ -818,16 +962,31 @@ def main() -> None:
     node = node_bin()
     os.environ["PATH"] = f"{node}:{os.environ['PATH']}"
 
-    result: dict[str, dict] = {}
-    for key, decl in decls.items():
+    def one(key: str, decl: dict) -> dict:
         known = old_plugins.get(key)
         if decl.get("github"):
-            result[key] = github_entry(key, decl, known, node, DECLARATIONS)
-        elif decl["npmName"]:
-            result[key] = registry_entry(key, decl, known, node, DECLARATIONS)
-        else:
-            result[key] = source_entry(key, decl, known, node, DECLARATIONS)
-        print(f"  {key:<28} {result[key].get('version', '?')}")
+            return github_entry(key, decl, known, node, DECLARATIONS)
+        if decl["npmName"]:
+            return registry_entry(key, decl, known, node, DECLARATIONS)
+        return source_entry(key, decl, known, node, DECLARATIONS)
+
+    # Dependency probes are independent fixed-output builds; run them side by
+    # side. A catalog that changed one plugin is bottlenecked by that plugin
+    # either way — a mixed one stops paying the sum of all of them.
+    jobs = args.jobs or int(os.environ.get("DSH_LOCK_JOBS", "4"))
+    result: dict[str, dict] = {}
+    if jobs <= 1:
+        for key, decl in decls.items():
+            result[key] = one(key, decl)
+            print(f"  {key:<28} {result[key].get('version', '?')}")
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futs = {key: pool.submit(one, key, decl) for key, decl in decls.items()}
+            # Collect in declaration order: the summary reads the same as a
+            # sequential run's, and the first failure is the one reported.
+            for key in decls:
+                result[key] = futs[key].result()
+                print(f"  {key:<28} {result[key].get('version', '?')}")
 
     doc = {
         "_comment": old.get("_comment")
