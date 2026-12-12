@@ -732,7 +732,7 @@ def github_entry(
             # one: both fail with a `got:` line each.
             entry["nestedPnpmDepsHash"] = fetcher_versions()["fakeHash"]
             outer_field = next(
-                f for f, fl in locks.items() if (tree / f).is_file()
+                fl for f, fl in locks.items() if (tree / f).is_file()
             )
             # strip only the OUTER hash: the nested fakeHash above must stay,
             # or the builders refuse to evaluate at all (no nested pin yet).
@@ -763,7 +763,7 @@ def github_entry(
             if found is DEP_FAILED:
                 sys.exit(f"{key}: could not determine its dependency-store hash")
             if found is not NO_DEPS:
-                field = next(f for f, fl in locks.items() if (tree / f).is_file())
+                field = next(fl for f, fl in locks.items() if (tree / f).is_file())
                 entry[field] = found
 
     entry["lockHashes"] = lock_hashes
