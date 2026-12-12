@@ -1,9 +1,13 @@
-# Keep the action pins in .github/workflows current.
+# Keep both kinds of pins in this repository current with Dependabot.
 #
-# Dependabot deliberately does NOT cover this repository's flake.lock: it has
-# no Nix ecosystem, so the file is invisible to it. That pin is refreshed by
-# .github/workflows/update-flake-lock.yml instead — the two mechanisms split
-# the automation between them, they are not alternatives.
+# - github-actions covers the pinned actions inside .github/workflows; because
+#   actions.lock exists, each bump updates the matching lockfile entry in the
+#   same pull request, so the two can never drift.
+# - nix covers flake.lock: it is a supported Dependabot ecosystem — Dependabot
+#   monitors the lock file and opens pull requests when flake inputs move
+#   upstream. It replaces the deleted update-flake-lock.yml workflow. Do not
+#   re-add a `nix flake update` workflow alongside it: the two bots would open
+#   competing pull requests.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -12,4 +16,17 @@ updates:
       interval: weekly
     # No grouping: at four pinned actions, one pull request per bump keeps a
     # regression bisectable to the single update that caused it.
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: nix
+    directory: /
+    schedule:
+      interval: weekly
+    # Grouped, unlike github-actions above: every input lands in the single
+    # flake.lock, so per-input pull requests would collide on the same file —
+    # the deleted workflow also refreshed all inputs in one commit.
+    groups:
+      flake-inputs:
+        patterns:
+          - "*"
     open-pull-requests-limit: 5
