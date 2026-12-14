@@ -1,8 +1,8 @@
 {
   "_comment": "Tracking pin for the `git` package set: the head of the upstream default branch (`branch`), plus the archive hash of that commit and the hash of its pnpm dependency store. Unlike `versions`, this object is not append-only — .github/workflows/update-versions.yml rewrites it whenever the branch moves, so `dshPackageSets.git` always builds the newest commit CI has seen. Refresh it by hand with `./scripts/prefetch-dsh-version.sh --git > /tmp/git.json && python3 scripts/merge-git.py pkgs/git.json /tmp/git.json`.",
   "branch": "master",
-  "version": "0.3.0-rc.1",
-  "commit": "bb6cdc38265d7e445b9ae6e18ff025cc918a9b87",
-  "srcHash": "sha256-QbN18ruhM6kw+pRw9UKNRnQzH3oqDqHIs4pQLd3d0xk=",
-  "pnpmDepsHash": "sha256-oevol6kvPwPsUuzVAzCaDhCf92OFB+hgJVa/0a/0GBg="
+  "version": "0.3.0-rc.2",
+  "commit": "5cbf6b8d614020bb10f4c1343b0f26c61a40767f",
+  "srcHash": "sha256-N0KJUSYugJ/mxlwkM99CbUbliQVWyxcr5+us3EVYahA=",
+  "pnpmDepsHash": "sha256-h0Ipp85XrMOEnlwlKv5cbPQlGf2p3ynqgkB4MpwZio0="
 }
