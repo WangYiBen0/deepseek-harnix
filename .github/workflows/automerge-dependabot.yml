@@ -1,0 +1,36 @@
+# Merge Dependabot's own pull requests once their checks pass.
+#
+# GitHub removed the repo-level "Enable auto-merge for Dependabot PRs"
+# setting, so the enablement has to happen from a workflow instead: fetch
+# metadata about the pull request Dependabot just opened and, when the actor
+# is Dependabot, put it on auto-merge (rebase, matching the merge method the
+# other automations use). The repo already has "Allow auto-merge" enabled;
+# branch protection plus required checks remain the actual gate.
+name: Automerge Dependabot
+
+on: pull_request
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  dependabot:
+    runs-on: ubuntu-latest
+    # Every non-Dependabot pull request pays one metadata call; skipping
+    # keeps the regular PR path free of this job entirely.
+    if: github.actor == 'dependabot[bot]'
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v3.1.0
+        with:
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+      - name: Enable auto-rebase merge
+        env:
+          GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+        run: gh pr merge --auto --rebase "$PR_URL"
+        # A rebase in-flight from a previous run or a just-started check
+        # both surface as failures here; they are retried by the next
+        # synchronize event, so they must not fail the workflow.
+        continue-on-error: true
