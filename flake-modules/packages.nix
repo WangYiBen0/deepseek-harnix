@@ -23,6 +23,46 @@ let
   upperFirst =
     s: (lib.toUpper (builtins.substring 0 1 s)) + (builtins.substring 1 (builtins.stringLength s) s);
 
+  # Native flake package names for the default plugin catalog. Catalog keys
+  # are npm names, so scoped ones carry `@`/`/` and some carry `.`; flatten
+  # those to a plain CLI-friendly slug. If two keys collapse to the same slug
+  # (for example `@dsh/plugin-manager` and `dsh-plugin-manager`) or a slug is
+  # already a fixed package name (`dsh-plugin-registry`), append a short
+  # deterministic hash of the original key so every plugin stays addressable.
+  pluginPackageName =
+    key:
+    let
+      withoutScope = lib.removePrefix "@" key;
+      slugChar = c: if builtins.match "[A-Za-z0-9_-]" c != null then c else "-";
+    in
+    "dsh-plugin-" + lib.concatStrings (map slugChar (lib.stringToCharacters withoutScope));
+
+  pluginPackagesFor =
+    pkgs:
+    let
+      entries = lib.mapAttrsToList (key: plugin: {
+        inherit key plugin;
+        base = pluginPackageName key;
+      }) (catalogFor pkgs);
+      groups = lib.groupBy (e: e.base) entries;
+      reserved = [ "dsh-plugin-registry" ];
+      nameOf =
+        e:
+        if builtins.length groups.${e.base} == 1 && !(builtins.elem e.base reserved) then
+          e.base
+        else
+          "${e.base}-${builtins.substring 0 12 (builtins.hashString "sha256" e.key)}";
+      named = map (e: {
+        name = nameOf e;
+        inherit (e) plugin;
+      }) entries;
+      names = map (x: x.name) named;
+    in
+    if builtins.length names != builtins.length (lib.unique names) then
+      throw "packages.nix: plugin package name collision in the default catalog"
+    else
+      lib.listToAttrs (map (x: lib.nameValuePair x.name x.plugin) named);
+
   # The `git` package set: the pinned head of the upstream branch (see
   # pkgs/unstable.json), so this builds the git repository rather than a
   # released tag. It used to be spelled `unstable`; the name says what the
@@ -123,13 +163,13 @@ in
         dsh-plugin-registry = pkgs.callPackage ../pkgs/dsh-plugin-registry.nix {
           plugins = catalogFor pkgs;
         };
-
-        # Individual catalog plugins stay under
-        # `legacyPackages.<system>.dshPlugins.<name>` (and inside the registry)
-        # rather than becoming thousands of top-level `packages` attributes:
-        # the generated topic catalog must not explode `nix flake show` or
-        # force every package's source evaluation on unrelated CI jobs.
-      } // channelPackages pkgs;
+      }
+      # Every default-catalog plugin as a first-class native Nix package:
+      # `nix build .#dsh-plugin-<slug>`. The values are thunks, so naming a
+      # package evaluates only that plugin; the raw npm-name catalog remains
+      # available as `legacyPackages.<system>.dshPlugins`.
+      // pluginPackagesFor pkgs
+      // channelPackages pkgs;
 
       apps = {
         dsh = {
