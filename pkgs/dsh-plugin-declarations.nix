@@ -1,7 +1,8 @@
-# What the curated dsh plugins *are* — and nothing else.
-#
-# One entry per plugin, keyed by the name the lock uses. A declaration is one
-# of three shapes:
+# What the default catalog's hand-maintained dsh plugins *are* — and nothing
+# else. The generated topic index supplies the rest via
+# `pkgs/dsh-plugin-index-declarations.nix`; `pkgs/dsh-plugin-catalog.nix` merges
+# both tables. One entry per plugin, keyed by the name the lock uses. A
+# declaration is one of three shapes:
 #
 #   { npmName = "…"; npmVersion = "1.2.3" or "latest"; }  # npm registry
 #   { github = "owner/repo" or { owner, repo, branch }; } # tracked repo head
@@ -32,6 +33,14 @@
   # npm lockfile fixture bundle (exercises the npm path).
   test-npm = {
     source = ../test/npm-plugin;
+    dshVersionRange = ">=0.2.1-alpha.1 <0.3";
+  };
+
+  # npm workspace member fixture bundle (exercises packageDir with hoisted
+  # node_modules and a member build script).
+  test-npm-workspace = {
+    source = ../test/npm-workspace-plugin;
+    packageDir = "packages/persona";
     dshVersionRange = ">=0.2.1-alpha.1 <0.3";
   };
 

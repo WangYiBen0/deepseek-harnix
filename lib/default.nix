@@ -184,7 +184,7 @@ let
     import ../pkgs/dsh-plugins.nix (
       {
         inherit pkgs;
-        declarations = import ../pkgs/dsh-plugin-declarations.nix;
+        declarations = import ../pkgs/dsh-plugin-catalog.nix;
         pluginLock = ../pkgs/plugins.lock.json;
       }
       // args

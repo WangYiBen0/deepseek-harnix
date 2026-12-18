@@ -27,6 +27,9 @@
   无需手动填写元数据；**`mkDshPlugins`** 可从一个声明文件构建整套插件
   （npm `latest`、GitHub 追踪或本地源码），版本与 hash 都冻结在生成的
   lock 文件里，
+- **`pkgs/plugins.index.json`** 是扫描 GitHub topic `dsh-plugins` 生成的
+  Discover format-1 索引，覆盖所有真正的 DSH 插件；默认目录由它构建，
+  并由 GitHub Action 定期刷新索引与 lock，
 - **`pkgs/versions.json`** 是一份只追加的 hash 列表；GitHub Action 会自动
   追加新的上游 `dsh-v*` 发行版，
 - **NixOS / Home Manager 模块**以声明式方式管理 dsh profile 及其插件列表，
@@ -92,16 +95,16 @@ Flake 输出：
 | `packages.<system>.deepseek-harness-<channel>` | `-stable`、`-rc`、`-beta`、`-alpha`：每个有发行版的 channel 一个别名，与其版本是同一个 derivation |
 | `packages.<system>.deepseek-harness-git` | 上游默认分支的固定头部（`pkgs/git.json`） |
 | `apps.<system>.*` | `dsh`——无需安装即可运行 CLI；`update-plugin-lock`——重新生成插件 lock（见[预置插件](#预置插件)） |
-| `packages.<system>.dsh-plugin-registry` | 由精选插件目录构建的静态 npm registry 树 |
+| `packages.<system>.dsh-plugin-registry` | 由默认插件目录构建的静态 npm registry 树 |
 | `legacyPackages.<system>.dshPackageSet` | 函数 `version -> package set`（仅限 Nix 代码；按需实例化一个发行版） |
 | `legacyPackages.<system>.dshPackage` | 函数 `version -> deepseek-harness` derivation（仅限 Nix 代码） |
 | `legacyPackages.<system>.dshPackageSets.<version>` | 每个发行版一个包集合，以精确版本字符串为键（每个条目是一个 thunk） |
 | `legacyPackages.<system>.dshPackageSets.latest`, `.latestRc`, …, `.git` | channel 快捷方式（每个预发布标签的最新版，以及分支头部） |
-| `legacyPackages.<system>.dshPlugins` | 精选插件目录（`pkgs/dsh-plugin-declarations.nix` + `pkgs/plugins.lock.json`） |
+| `legacyPackages.<system>.dshPlugins` | 默认插件目录：生成的 topic 索引加手工维护的夹具，由 `pkgs/plugins.lock.json` 固定 |
 | `lib.mkDshPluginFor.<system>`、`lib.mkDshPluginsFor.<system>` | 针对指定系统的插件构建器 / 插件集合构建器（纯求值可用）；`lib.mkDshPlugin` / `lib.mkDshPlugins` 是 impure 形式 |
 | `overlays.default` | 将 `deepseek-harness`、`mkDshPlugin`、`mkDshPlugins` 和 `dshPackageSets`（仅按版本为键，没有 `latest`/`git` 快捷方式）注入 pkgs |
 | `nixosModules.default`, `homeModules.default` | 声明式 profile 和服务 |
-| `checks.<system>.*` | 共十一个 check；其中 `plugin-e2e`、`dsh-modules-vm`、`home-manager-module` 是关键（见「开发」） |
+| `checks.<system>.*` | 最多十三个 check（Linux 额外包含 VM 与模块检查；registry tarball 检查仅限 x86_64-linux）；其中 `plugin-e2e`、`dsh-modules-vm`、`home-manager-module` 是关键（见「开发」） |
 
 每个包集合都暴露 `deepseek-harness`（别名 `dsh`）、`withPlugins`、
 `mkDshPlugin`、`mkDshPlugins` 和 `version`。
@@ -190,7 +193,11 @@ $ nix run github:WangYiBen0/deepseek-harnix#update-plugin-lock -- \
 就直接复用，不再触发任何构建——分支头动了但依赖没动的插件，几秒钟即可
 重新钉住。`--jobs N`（默认 4）让确实需要的探测并行执行，`--only a,b`
 把本次运行限制在指定插件上，`--refetch-dep-hashes` 则无视指纹、全部
-重新推导。
+重新推导。`--source-only` 只固定 Git 树并记录 manifest 快照（面向
+topic 规模目录的第一遍快速扫描）；尚未推导出依赖 store hash 的条目会
+带上 `depsPending`，它可以安全求值，并由后续的依赖阶段补齐。
+`--max-seconds` 在时间预算用尽后停止调度新探测并写出部分 lock 的检查点，
+`--transport curl` 则绕过 Nix daemon 直接下载归档。
 
 再把整个集合变成 `pluginList`：
 
@@ -211,9 +218,10 @@ in
 在 NixOS / Home Manager 里，overlay 把它缩短成
 `pkgs.mkDshPlugins { declarations = ./my-plugins.nix; pluginLock = ./plugins.lock.json; }`。
 重复运行是幂等的；`--check`（加 `--online` 可同时重新解析移动引用）会在
-lock 与声明不再一致时失败。本仓库自己的目录
-（`pkgs/dsh-plugin-declarations.nix` + `pkgs/plugins.lock.json`）正是用这套
-流程维护的——版本机器人每次运行都会重新生成 lock。
+lock 与声明不再一致时失败。本仓库自己的目录也用同一套流程维护，只是多了
+一个生成输入：`pkgs/plugins.index.json` 来自 GitHub topic 扫描，手工维护的
+夹具留在 `pkgs/dsh-plugin-declarations.nix`，目录工作流每次运行都会重新
+生成 `pkgs/plugins.lock.json`。
 
 ### `mkDshPlugin`
 
@@ -258,12 +266,17 @@ mkDshPlugin {
 
 行为：
 
-- 包名/版本/描述从源码的 `package.json` 读取
-  （一次很小的 import-from-derivation 读取，由 Nix 缓存），
+- 对于 GitHub 源码树，生成器会把包名/版本/描述以及 npm 平台约束记录在
+  lock 中，因此求值整个目录无需 import-from-derivation；直接给出的源码树和
+  tarball 仍会读取 `package.json`（一次很小的缓存读取），
 - lockfile 决定使用哪个包管理器（pnpm / npm / yarn），全程离线构建；
-  声明了依赖却未附带 lockfile 的插件会被拒绝并给出说明，
+  声明了依赖却未附带 lockfile 的插件会在构建期失败并给出说明，除非
+  `pluginLock`（生成的条目）或 `npmLockfile` 提供了 lockfile，
 - 输出是插件包目录（`package.json` 位于 `$out`）连同其 `node_modules`
-  ——一个自包含的包，形状与 dsh 的 profile 加载器对树外 bundle 的期望一致，
+  ——一个自包含的包，形状与 dsh 的 profile 加载器对树外 bundle 的期望一致。
+  npm/yarn workspace 成员会在 `packageDir` 中运行构建脚本，并把提升到
+  workspace 根目录的依赖合并进 `$out/node_modules`（pnpm 路径则使用
+  `pnpm deploy --prod`），
 - 一个 pnpm workspace 若还要构建带自己 lockfile 的**嵌套** workspace
   （`vendor/…`，一个 git submodule），需要它自己的依赖 store：
   解包 `nestedPnpmDeps`，并给 `nestedPnpmDir` 的 `pnpm-workspace.yaml`
@@ -289,9 +302,10 @@ mkDshPlugin {
 `pluginLock`）以及任意 `mkDshPlugin` 参数——后者成为集合中每个条目的默认值。
 声明映射以插件名为键，每个值是上面三种形式之一。`github` 条目通过
 `pkgs.fetchFromGitHub` 从 lock 冻结的 `rev`/`hash` 解析——lock 里没有对应
-条目（或已过期）时会抛出带重新生成命令的错误。声明了依赖的 GitHub 插件
-必须在源码树里附带依赖 lockfile（与本地 `source` 源码树同一契约）；lock
-生成器会拒绝记录不满足该条件的插件。
+条目（或已过期）时会抛出带重新生成命令的错误。当 GitHub 插件声明了依赖却
+没有附带 lockfile 时，lock 生成器会用 npm 解析一份并记录在 lock 旁边
+（效果等同于手动传入 `npmLockfile`）；若解析失败，该条目会记录在
+`skipped` 中，下次重新生成时重试，而不会破坏目录中的其他插件。
 
 可通过 `lib.mkDshPluginsFor.<system>` 访问，也可通过 `overlays.default`
 作为 `pkgs.mkDshPlugins` 访问，或按包集合访问
@@ -413,10 +427,15 @@ reset 里点名时才会被接管。NixOS 上配置了多个 `programs.dsh.users
 
 ## 插件目录与 registry 订阅
 
-`pkgs/dsh-plugin-declarations.nix` 是精选插件目录；flake 将其暴露为
-`dshPlugins`，并构建为 `dsh-plugin-registry`——一个**静态 npm
-registry 树**，dsh 的插件管理器可从中安装（按照 `--registry` 的处理方式，
-dsh 的 registry 就是 npm registry）：
+默认目录有两个来源。`pkgs/plugins.index.json` 是扫描 GitHub topic
+`dsh-plugins` 生成的 Discover format-1 索引，覆盖所有真正的 DSH bundle；
+`pkgs/dsh-plugin-declarations.nix` 保存手工维护的夹具和本地新增项。
+`pkgs/dsh-plugin-index-declarations.nix` 把索引转换成固定 Git 声明，
+`pkgs/dsh-plugin-catalog.nix` 合并两者，`scripts/lock-dsh-plugins.py` 再把
+每个条目冻结进 `pkgs/plugins.lock.json`。flake 将结果暴露为 `dshPlugins`，
+并构建为 `dsh-plugin-registry`——一个**静态 npm registry 树**，dsh 的插件
+管理器可从中安装（按照 `--registry` 的处理方式，dsh 的 registry 就是 npm
+registry）：
 
 ```console
 $ nix build .#dsh-plugin-registry
@@ -430,23 +449,61 @@ $ cd result && python3 -m http.server 4873
 汇总该列表。`registryBaseUrl` 可覆盖：
 `dsh-plugin-registry.override { registryBaseUrl = "https://plugins.example.com"; }`。
 
-目录被拆成两半：插件只声明一次，也只固定一次。
+### 生成的 topic 索引
+
+`scripts/gen-plugin-index.py` 扫描 topic，跟进 workspace 声明和 monorepo
+包目录，只输出默认分支中确实包含真正 bundle 的仓库：非 private 的
+`package.json`、合法的 npm 名称和精确 SemVer 版本、非空的
+`dsh.bundle.patch` 路径或列表，以及包内存在且不止包含注释的 patch 文件。
+挂着 topic 的非插件、private workspace 外壳、非法 `engines.dsh` 范围、
+重复 npm 名称，以及使用 SHA-256 commit id 的仓库（Discover format 1 要求
+40 位十六进制 commit）都会被过滤掉。每个保留条目都固定到验证其 manifest
+与 patch 文件时所用的确切 commit，因此索引和 lock 描述的是同一棵树。
+
+扫描器刻意保持独立，以后可以迁移到单独的公共目录仓库；flake 只读取生成
+的 JSON。`scripts/check-plugin-index.py` 独立校验 format 1，并支撑
+`plugin-index` check。刷新工作流
+（`.github/workflows/update-plugins.yml`）每天以及手动触发时运行，重新
+生成索引，依次运行源码 lock 阶段与带预算的依赖阶段，并创建 pull request；
+auto-merge 会等 CI 通过后再启用。
+
+目录拆分后，插件只声明一次，也只固定一次：
 
 | 文件 | 内容 | 由谁写 |
 | --- | --- | --- |
-| `pkgs/dsh-plugin-declarations.nix` | 插件**是什么**：`npmName`、它跟随的 tag（`"latest"`）、源码树、`dshVersionRange` | 你 |
-| `pkgs/plugins.lock.json` | **哪一份字节**：解析后的版本、tarball hash、依赖 store hash、解析出的 `package-lock.json` | `scripts/lock-dsh-plugins.py` |
+| `pkgs/plugins.index.json` | 生成的 Discover format-1 topic 索引：npm 名称、精确版本、固定 Git commit、包路径和 `engines.dsh` | `scripts/gen-plugin-index.py` |
+| `pkgs/dsh-plugin-index-declarations.nix` | 从索引到固定 `github` 声明的适配器 | 你 |
+| `pkgs/dsh-plugin-declarations.nix` | 手工维护插件**是什么**：`npmName`、它跟随的 tag（`"latest"`）、源码树、`dshVersionRange` | 你 |
+| `pkgs/dsh-plugin-catalog.nix` | 合并后的声明表（夹具 + 生成索引） | 你 |
+| `pkgs/plugins.lock.json` | **哪一份字节**：解析后的版本、tarball/树 hash、manifest 快照、依赖 store hash、解析出的 `package-lock.json`，以及 `depsPending`、`skipped` 条目 | `scripts/lock-dsh-plugins.py` |
 
 ```console
-$ ./scripts/lock-dsh-plugins.py           # 修改声明后重新生成
+$ ./scripts/gen-plugin-index.py --output pkgs/plugins.index.json \
+    --previous pkgs/plugins.index.json --jobs 24
+$ ./scripts/check-plugin-index.py pkgs/plugins.index.json
+$ ./scripts/lock-dsh-plugins.py           # 修改目录后重新生成
 $ ./scripts/lock-dsh-plugins.py --check   # 结构性漂移，无网络
-$ ./scripts/lock-dsh-plugins.py --check --online   # 同时重新抓取 tarball hash
+$ ./scripts/lock-dsh-plugins.py --check --online   # 同时重新解析移动引用
 ```
 
-因此一条声明既不含 hash，也不含（registry 插件的）版本。升级插件是一行改动
-加一次重新生成；当某条声明没有 lock 条目、lock 里带着声明已不存在的键，或
-条目缺少版本时，`plugin-lock` check 会失败——而对比记录的 tarball hash 与
-npm 上实际值的，是 `--check --online`，因为 Nix 的 check 本身无法重新抓取。
+因此一条声明既不含 hash，也不含（registry 插件的）版本。升级插件是一行
+改动加一次重新生成；当某条声明没有 lock 条目、lock 里带着声明已不存在的
+键，或条目缺少版本时，`plugin-lock` check 会失败——而对比记录的 tarball
+hash 与 npm 上实际值的，是 `--check --online`，因为 Nix 的 check 本身无法
+重新抓取。
+
+真正的插件仍可能无法离线打包（npm 解析不了依赖树、临时抓取失败、仓库没有
+可用的 lockfile）。生成器会把这类情况记录在 `skipped` 中，而不是中止整个
+目录；`dsh-plugins.nix` 会把它们排除在可构建集合之外，下次运行再重试。
+`skipped` 标记仍必须指向真实声明，且不能与已固定条目重叠——`plugin-lock`
+check 会同时检查这两点。
+
+因此目录工作流分两遍锁定：`--source-only` 先为每棵新增或移动的源码树
+写入 rev、hash 和 manifest，然后依赖阶段在时间预算内补齐 store hash。停留在
+`depsPending` 状态的条目仍然可以求值，也仍是 `dshPlugins` 的一部分；
+只有在其 hash 补齐前构建它才会失败——源码树已带 lockfile 时给出 Nix
+标准的 `got:` hash，依赖阶段尚未生成 lockfile 时则给出缺少 lockfile 的
+说明。下次运行会复用已完成的条目，从预算停止处继续。
 
 ### 静态版本范围
 
@@ -588,10 +645,11 @@ $ nix flake check --all-systems                # 本机执行全部 check，
 | `plugin-e2e` | 一个由 Nix 构建、经 `pluginList` 预置的插件，通过声明式 profile 挂载，并在真实 `dsh` 中让 patch 层生效 |
 | `dsh-modules-vm` | 真实 NixOS VM：`$HOME` 展开、seed 的 patch 层在重建后保留、`dsh-config-reset` 语义，以及针对假模型端点的一次真实 agent 回合 |
 | `home-manager-module` | 生成的激活脚本与 systemd 单元 |
-| `mkDshPlugin-npm`、`mkDshPlugin-pnpm-workspace`、`mkDshPlugin-npm-registry` | 三条打包路径（npm lockfile、pnpm workspace 成员、registry tarball） |
+| `mkDshPlugin-npm`、`mkDshPlugin-npm-workspace`、`mkDshPlugin-pnpm-workspace`、`mkDshPlugin-npm-registry` | 四条打包路径（npm lockfile、npm workspace 成员、pnpm workspace 成员、registry tarball） |
+| `plugin-index` | `pkgs/plugins.index.json` 仍然通过 Discover format 1 校验 |
+| `plugin-lock` | `pluginLock` 能解析 `npmVersion = "latest"`、仓库 lock 覆盖每一条声明（`skipped` 除外）、skipped 标记指向真实声明、未固定的插件是求值错误 |
 | `range-eval` | `dshVersionRange` 的算术，以及不兼容插件会被拒绝 |
 | `plugin-registry`、`git-pin`、`versions-json` | registry 树、移动的 `git` 固定点、发行版列表 |
-| `plugin-lock` | `pluginLock` 能解析 `npmVersion = "latest"`、仓库 lock 覆盖每一条声明、未固定的插件是求值错误 |
 
 `test/minimal-plugin/` 是端到端检查使用的仅含 patch 的 bundle 夹具：
 它通过 `mkDshPlugin` 构建，用 `pluginList` 预置进 harness，通过声明式
@@ -610,9 +668,11 @@ $ nix flake check --all-systems                # 本机执行全部 check，
 
 lock 这条路是 DRY 的那条，也是本仓库自己的目录在用的：声明只写包名和 tag，
 生成器负责解析版本、tarball hash、依赖 store hash，并在已发布的 tarball
-声明了运行时依赖却不带 lockfile 时，在 lock 旁边解析出一份
-`package-lock.json`。每次升级只需重新生成一次，不必从构建日志里抄 digest，
-而一旦两者漂移，`plugin-lock` 就会让 CI 失败。
+或 GitHub 树声明了依赖却不带 lockfile 时，在 lock 旁边解析出一份
+`package-lock.json`。GitHub 条目还会记录解析后的 manifest 快照，因此在外
+系统上求值整个目录时不需要 import-from-derivation。每次升级只需重新生成
+一次，不必从构建日志里抄 digest，而一旦两者漂移，`plugin-lock` 就会让 CI
+失败。
 
 `package.json` 中的范围仍具有它们一贯的含义，但无法在构建*内部*解析：
 Nix 构建没有网络，因此 npm/pnpm 将不得不针对一个不可达的 registry 去解析
@@ -664,13 +724,18 @@ NixOS/HM 模块在 `modules/`。
 | `lib/default.nix` | 内部辅助函数：发行版列表、版本名清理、`mkDshPackageSet` |
 | `pkgs/deepseek-harness.nix` | deepseek-harness 包（版本 + hash 参数化） |
 | `pkgs/mkDshPlugin.nix` | npm/GitHub → dsh 插件包构建器 |
-| `pkgs/dsh-plugin-declarations.nix` | 精选目录的声明（插件是什么，不含 hash） |
-| `pkgs/plugins.lock.json`、`pkgs/plugin-locks/` | 这些声明的生成固定点（版本、hash、解析出的依赖树） |
-| `scripts/lock-dsh-plugins.py` | 重新生成该 lock |
+| `pkgs/plugins.index.json` | 生成的 GitHub topic `dsh-plugins` Discover format-1 索引（由 action 维护） |
+| `pkgs/dsh-plugin-index-declarations.nix` | 索引 → 固定 `github` 声明的适配器 |
+| `pkgs/dsh-plugin-declarations.nix` | 手工维护的夹具和本地目录新增项（插件是什么，不含 hash） |
+| `pkgs/dsh-plugin-catalog.nix` | 合并后的默认目录：生成索引 + 手工声明 |
+| `pkgs/plugins.lock.json`、`pkgs/plugin-locks/` | 目录的生成固定点（版本、hash、manifest、解析出的依赖树） |
+| `scripts/gen-plugin-index.py` | 扫描 GitHub topic 并写出 `pkgs/plugins.index.json` |
+| `scripts/check-plugin-index.py` | 独立的 Discover format-1 校验器 |
+| `scripts/lock-dsh-plugins.py` | 重新生成插件 lock |
 | `test/plugins/driver.sh` | 真实插件兼容性运行的通用驱动器（用例位于 `.prefetch/`，从不提交） |
 | `test/vm-modules.nix` | `checks.<system>.dsh-modules-vm` 背后的 NixOS VM 测试 |
-| `test/minimal-plugin/`、`test/npm-plugin/`、`test/workspace-plugin/` | 三条 `mkDshPlugin` 打包路径的夹具 |
-| `pkgs/dsh-plugin-registry.nix`、`pkgs/dsh-registry-writer.js` | 精选目录的静态 npm registry 树 |
+| `test/minimal-plugin/`、`test/npm-plugin/`、`test/npm-workspace-plugin/`、`test/workspace-plugin/` | 四条 `mkDshPlugin` 打包路径的夹具 |
+| `pkgs/dsh-plugin-registry.nix`、`pkgs/dsh-registry-writer.js` | 默认目录的静态 npm registry 树 |
 | `pkgs/completions/` | bash/zsh/fish 脚本，以及驱动各 shell 的检查 |
 | `pkgs/versions.json` | 发行版 hash 列表（只追加，由 action 维护） |
 | `pkgs/git.json` | `dshPackageSets.git` 的移动固定点（由 action 维护） |
@@ -684,3 +749,4 @@ NixOS/HM 模块在 `modules/`。
 | `scripts/prefetch-dsh-version.sh` | 单个发行版的 hash 计算（`--git` 取分支头部） |
 | `scripts/merge-versions.py` | versions.json 合并辅助脚本 |
 | `scripts/merge-git.py` | 原地刷新 `git` 固定点 |
+| `.github/workflows/update-plugins.yml` | 每日 topic 扫描、索引/lock 刷新和 pull request（由 action 维护） |

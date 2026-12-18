@@ -8,6 +8,11 @@ workflows:
     '.github/workflows/ci.yml':
         - 'actions/checkout@v7.0.1'
         - 'cachix/install-nix-action@v32.1.0'
+    '.github/workflows/update-plugins.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/create-github-app-token@v3.4.0'
+        - 'cachix/install-nix-action@v32.1.0'
+        - 'peter-evans/create-pull-request@v8.1.3'
     '.github/workflows/update-versions.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/create-github-app-token@v3.4.0'
