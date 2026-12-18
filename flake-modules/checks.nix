@@ -326,6 +326,17 @@
               pluginLock = ../test/plugin-lock.json;
             };
             resolvedFromRepoLock = (import ../pkgs/dsh-plugins.nix { inherit pkgs; }).test-persona;
+            # The catalog is also exposed as native flake packages, not just
+            # as `legacyPackages.dshPlugins` or registry tarballs. Every
+            # generated package name is a plain attr-safe slug.
+            nativePackages = self.packages.${pkgs.stdenv.hostPlatform.system};
+            nativeFixture = nativePackages.dsh-plugin-test-persona;
+            pluginPackageNames = builtins.filter (
+              n: lib.hasPrefix "dsh-plugin-" n
+            ) (builtins.attrNames nativePackages);
+            nativeNamesValid = builtins.all (
+              n: builtins.match "[A-Za-z0-9_-]+" n != null
+            ) pluginPackageNames;
             # An entry the lock does not know must fail at evaluation time,
             # naming the key and the generator, rather than fall through to a
             # placeholder hash and fail 20 minutes into a build.
@@ -342,10 +353,11 @@
               (set.mkDshPlugin { npmName = "ms"; npmVersion = "latest"; }).drvPath
             );
           in
+          assert nativeNamesValid;
           pkgs.runCommand "dsh-plugin-lock-check"
             {
               nativeBuildInputs = [ pkgs.jq ];
-              inherit resolvedFromRepoLock;
+              inherit resolvedFromRepoLock nativeFixture;
               resolvedVersion = resolved.npmVersion;
               resolvedName = resolved.npmName;
               declarationKeysJson = builtins.toJSON declarationKeys;
@@ -378,9 +390,12 @@
               jq -e 'all(.plugins[] | select(has("rev")); (.rev | test("^[0-9a-f]{40}$")) and (.hash | startswith("sha256-")))' ${../pkgs/plugins.lock.json} > /dev/null
               jq -e 'all(.plugins[] | select(.depsPending == true); (has("npmDepsHash") or has("pnpmDepsHash") or has("yarnDepsHash")) | not)' ${../pkgs/plugins.lock.json} > /dev/null
 
-              # A plugin built from the repository lock came out of its entry.
+              # A plugin built from the repository lock came out of its entry,
+              # and the same catalog entry is addressable as a native package.
               test -f $resolvedFromRepoLock/package.json
               grep -q '"name": "dsh-test-persona"' $resolvedFromRepoLock/package.json
+              test -f $nativeFixture/package.json
+              grep -q '"name": "dsh-test-persona"' $nativeFixture/package.json
 
               # Both unpinned shapes are evaluation errors, not builds that
               # quietly use a placeholder hash.

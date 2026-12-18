@@ -29,6 +29,7 @@
   lock 文件里，
 - **`pkgs/plugins.index.json`** 是扫描 GitHub topic `dsh-plugins` 生成的
   Discover format-1 索引，覆盖所有真正的 DSH 插件；默认目录由它构建，
+  并把每个条目暴露为原生 `packages.<system>.dsh-plugin-<slug>` 包，
   并由 GitHub Action 定期刷新索引与 lock，
 - **`pkgs/versions.json`** 是一份只追加的 hash 列表；GitHub Action 会自动
   追加新的上游 `dsh-v*` 发行版，
@@ -96,6 +97,7 @@ Flake 输出：
 | `packages.<system>.deepseek-harness-git` | 上游默认分支的固定头部（`pkgs/git.json`） |
 | `apps.<system>.*` | `dsh`——无需安装即可运行 CLI；`update-plugin-lock`——重新生成插件 lock（见[预置插件](#预置插件)） |
 | `packages.<system>.dsh-plugin-registry` | 由默认插件目录构建的静态 npm registry 树 |
+| `packages.<system>.dsh-plugin-<slug>` | 默认目录中的每个插件各自的原生包（`dsh-plugin-<slug>`；非 scoped 名称即 `dsh-plugin-<npm-name>`，scoped 名称去掉 `@` 并压平 `/`，slug 冲突或 registry 名称会追加确定性的 hash 后缀） |
 | `legacyPackages.<system>.dshPackageSet` | 函数 `version -> package set`（仅限 Nix 代码；按需实例化一个发行版） |
 | `legacyPackages.<system>.dshPackage` | 函数 `version -> deepseek-harness` derivation（仅限 Nix 代码） |
 | `legacyPackages.<system>.dshPackageSets.<version>` | 每个发行版一个包集合，以精确版本字符串为键（每个条目是一个 thunk） |
@@ -433,11 +435,16 @@ reset 里点名时才会被接管。NixOS 上配置了多个 `programs.dsh.users
 `pkgs/dsh-plugin-index-declarations.nix` 把索引转换成固定 Git 声明，
 `pkgs/dsh-plugin-catalog.nix` 合并两者，`scripts/lock-dsh-plugins.py` 再把
 每个条目冻结进 `pkgs/plugins.lock.json`。flake 将结果暴露为 `dshPlugins`，
-并构建为 `dsh-plugin-registry`——一个**静态 npm registry 树**，dsh 的插件
-管理器可从中安装（按照 `--registry` 的处理方式，dsh 的 registry 就是 npm
-registry）：
+并把每个条目变成原生 Nix 包
+`packages.<system>.dsh-plugin-<slug>`——非 scoped 名称直接映射为
+`dsh-plugin-<name>`，scoped 名称去掉 `@` 并把 `/` 和 `.` 压平为 `-`，
+slug 冲突（例如 `@dsh/plugin-manager` 与 `dsh-plugin-manager`）或固定的
+registry 名称会追加确定性的 hash 后缀。它还会构建 `dsh-plugin-registry`
+——一个**静态 npm registry 树**，dsh 的插件管理器可从中安装（按照
+`--registry` 的处理方式，dsh 的 registry 就是 npm registry）：
 
 ```console
+$ nix build .#dsh-plugin-test-persona
 $ nix build .#dsh-plugin-registry
 $ cd result && python3 -m http.server 4873
 # 然后在 dsh 的插件管理器里把 http://127.0.0.1:4873 设为 registry，
@@ -500,7 +507,8 @@ check 会同时检查这两点。
 
 因此目录工作流分两遍锁定：`--source-only` 先为每棵新增或移动的源码树
 写入 rev、hash 和 manifest，然后依赖阶段在时间预算内补齐 store hash。停留在
-`depsPending` 状态的条目仍然可以求值，也仍是 `dshPlugins` 的一部分；
+`depsPending` 状态的条目仍然可以求值，也仍是 `dshPlugins` 及其
+`packages.<system>.dsh-plugin-<slug>` 包的一部分；
 只有在其 hash 补齐前构建它才会失败——源码树已带 lockfile 时给出 Nix
 标准的 `got:` hash，依赖阶段尚未生成 lockfile 时则给出缺少 lockfile 的
 说明。下次运行会复用已完成的条目，从预算停止处继续。
