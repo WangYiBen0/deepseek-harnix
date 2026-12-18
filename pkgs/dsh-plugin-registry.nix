@@ -1,7 +1,7 @@
-# Turn the curated plugin catalog (pkgs/dsh-plugin-declarations.nix, pinned by
-# pkgs/plugins.lock.json) into a static, servable npm registry tree — the
-# "subscription link" dsh's plugin manager can install from via its registry
-# field (pnpm `--registry`).
+# Turn the default plugin catalog (generated topic index plus hand-maintained
+# declarations, pinned by pkgs/plugins.lock.json) into a static, servable npm
+# registry tree — the "subscription link" dsh's plugin manager can install from
+# via its registry field (pnpm `--registry`).
 #
 #   nix build .#dsh-plugin-registry
 #   cd result && python3 -m http.server 4873
@@ -22,8 +22,8 @@
 let
   writer = ./dsh-registry-writer.js;
 
-  # Per-plugin metadata, read from the plugin's manifest (IFD, already
-  # computed by mkDshPlugin and cached by Nix).
+  # Per-plugin metadata from the plugin's manifest: a lock snapshot for
+  # fetched trees, or an import-from-derivation read for a local source tree.
   metaOf =
     plugin:
     let
@@ -129,6 +129,6 @@ stdenv.mkDerivation {
   };
 
   meta = {
-    description = "Static npm registry tree serving the curated dsh plugin catalog";
+    description = "Static npm registry tree serving the default dsh plugin catalog";
   };
 }

@@ -68,7 +68,7 @@ let
 in
 {
   flake = {
-    # Per-release package sets and the curated plugin catalog are plain data,
+    # Per-release package sets and the default plugin catalog are plain data,
     # not derivations, so they live under `legacyPackages` — the flake schema
     # has no slot for them, and inventing a top-level output makes
     # `nix flake show` render it as "unknown" and flake checkers warn.
@@ -118,17 +118,18 @@ in
         default = config.packages.deepseek-harness;
         deepseek-harness-git = (gitSetFor pkgs).deepseek-harness;
 
-        # Static npm registry tree built from the curated catalog — the
+        # Static npm registry tree built from the default catalog — the
         # plugin-manager "subscription link".
         dsh-plugin-registry = pkgs.callPackage ../pkgs/dsh-plugin-registry.nix {
           plugins = catalogFor pkgs;
         };
 
-        # Individual plugins from the curated catalog, exposed as first-class
-        # flake packages so they can be built with `nix build .#<plugin-name>`
-        # without pulling the whole registry or harness.
-      } // lib.mapAttrs' (name: plugin: lib.nameValuePair "dsh-plugin-${name}" plugin) (catalogFor pkgs)
-        // channelPackages pkgs;
+        # Individual catalog plugins stay under
+        # `legacyPackages.<system>.dshPlugins.<name>` (and inside the registry)
+        # rather than becoming thousands of top-level `packages` attributes:
+        # the generated topic catalog must not explode `nix flake show` or
+        # force every package's source evaluation on unrelated CI jobs.
+      } // channelPackages pkgs;
 
       apps = {
         dsh = {

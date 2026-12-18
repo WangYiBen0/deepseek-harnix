@@ -1,5 +1,5 @@
-# Curated dsh plugin catalog: declarations (`dsh-plugin-declarations.nix`)
-# turned into plugin packages, pinned by the generated lock.
+# Default dsh plugin catalog: declarations turned into plugin packages and
+# pinned by the generated lock.
 #
 # The split is deliberate. The declaration says *what* a plugin is — its npm
 # name, the tag or repository head it tracks, where its source tree lives. The
@@ -22,17 +22,25 @@
   # The generated pin file. Overridable so the lock generator can evaluate
   # against a stub and read back the hash Nix expects.
   pluginLock ? ./plugins.lock.json,
-  # What the plugins *are*: the curated catalog by default, or any attrset (or
-  # path to a file holding one) of declarations of the same shape.
-  declarations ? import ./dsh-plugin-declarations.nix,
+  # What the plugins *are*: the default catalog (generated index + local
+  # declarations) by default, or any attrset (or path to a file holding one)
+  # of declarations of the same shape.
+  declarations ? import ./dsh-plugin-catalog.nix,
 }:
 
 let
-  decls = if builtins.isAttrs declarations then declarations else import declarations;
+  rawDecls = if builtins.isAttrs declarations then declarations else import declarations;
   lockData =
     if builtins.isAttrs pluginLock
     then pluginLock
     else builtins.fromJSON (builtins.readFile pluginLock);
+  # A generated catalog can contain a genuine plugin whose offline packaging
+  # cannot be resolved yet (no lockfile, a failing build probe, a transient
+  # fetch failure). The lock records those under `skipped`; they are retried
+  # by the next lock generation and stay out of the buildable catalog until
+  # they have an entry, instead of breaking evaluation of every other plugin.
+  skipped = lockData.skipped or { };
+  decls = lib.filterAttrs (name: _: !(builtins.hasAttr name skipped)) rawDecls;
 
   # A `github` declaration may name its repo as "owner/repo" or
   # `{ owner, repo; }`; the optional `branch` names what to *track* and is
@@ -90,6 +98,45 @@ let
           declaration.npmName or null
         else
           declaration.npmName or "dsh-${key}";
+      lockEntry = lockData.plugins.${key} or { };
+      pluginManifest = lockEntry.manifest or null;
+      # Resolve a generated `package-lock.json` against the lock's directory
+      # here, while `pluginLock` is still the path. The builder then receives
+      # the parsed lock attrset shared by the whole catalog, instead of every
+      # plugin re-reading and re-parsing the multi-megabyte JSON.
+      npmLockfileResolved =
+        if !(lockEntry ? npmLockfile) then
+          null
+        else if builtins.isPath pluginLock then
+          dirOf pluginLock + "/${lockEntry.npmLockfile}"
+        else
+          throw "dsh-plugins.nix: ${key} needs a generated npmLockfile, so pluginLock must be a path";
+      # A monorepo can keep its workspace lockfile in a subdirectory (for
+      # example `plugins/` while the package is `plugins/dsh`). The generator
+      # records that root as `workspaceDir`; root the fetched tree there and
+      # make packageDir relative to it, so mkDshPlugin sees the lockfile.
+      workspaceDir = lockEntry.workspaceDir or null;
+      githubTree =
+        if declaration ? github then
+          githubSource key declaration.github (declaration.fetchSubmodules or false)
+        else
+          null;
+      buildSource =
+        if githubTree == null then
+          null
+        else if workspaceDir != null then
+          "${githubTree}/${workspaceDir}"
+        else
+          githubTree;
+      effectivePackageDir =
+        if workspaceDir == null then
+          declaration.packageDir or null
+        else if !(declaration ? packageDir) || declaration.packageDir == workspaceDir then
+          null
+        else if lib.hasPrefix "${workspaceDir}/" declaration.packageDir then
+          lib.removePrefix "${workspaceDir}/" declaration.packageDir
+        else
+          throw "dsh-plugins.nix: ${key} declares packageDir ${declaration.packageDir} outside workspaceDir ${workspaceDir}";
       # A `nestedPnpmDir` declaration builds against an *offline store* the
       # plugin's own build script installs into (a vendored git submodule
       # workspace with its own lockfile). The generator probes that store and
@@ -103,9 +150,7 @@ let
           pkgs.fetchPnpmDeps {
             pname = "dsh-plugin-${key}-nested-store";
             version = "0";
-            src =
-              githubSource key declaration.github (declaration.fetchSubmodules or false)
-              + "/${declaration.nestedPnpmDir}";
+            src = "${githubTree}/${declaration.nestedPnpmDir}";
             pnpm = pkgs.pnpm_11;
             fetcherVersion = 4;
             hash =
@@ -122,15 +167,26 @@ let
         "npmVersionRange"
         "npmVersionRegex"
         "fetchSubmodules"
+        "packageDir"
       ])
       // (lib.optionalAttrs (declaration ? github) {
-        source = githubSource key declaration.github (declaration.fetchSubmodules or false);
+        source = buildSource;
+      })
+      // (lib.optionalAttrs (effectivePackageDir != null) {
+        packageDir = effectivePackageDir;
       })
       // (lib.optionalAttrs (nestedDeps != null) {
         nestedPnpmDeps = nestedDeps;
       })
+      // (lib.optionalAttrs (pluginManifest != null) {
+        inherit pluginManifest;
+      })
+      // (lib.optionalAttrs (npmLockfileResolved != null) {
+        npmLockfile = npmLockfileResolved;
+      })
       // {
-        inherit npmName pluginLock;
+        inherit npmName;
+        pluginLock = lockData;
         lockKey = key;
       }
     );

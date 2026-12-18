@@ -81,6 +81,11 @@
   # would inject it as an argument nobody asked for — the same trap that put
   # nixpkgs' `src` and `commit` into the harness derivation.
   pluginLock ? null,
+  # Manifest metadata already resolved by scripts/lock-dsh-plugins.py for a
+  # fetched tree. Skipping the import-from-derivation package.json read here
+  # keeps evaluation of the full catalog pure/foreign-system friendly; the
+  # fields are exactly those `manifestFrom` and `manifestDrv` emit.
+  pluginManifest ? null,
   # Which lock entry this plugin reads. Defaults to `npmName`, then `pname`,
   # then the package name from package.json, so a registry plugin needs no
   # key of its own.
@@ -243,6 +248,19 @@ let
 
   npmLockfileFinal = if npmLockfile != null then npmLockfile else lockfileFromLock;
 
+  # A generated lockfile's basename carries the plugin key (possibly scoped
+  # with `@`/`/`), which Nix rejects as a store path name when the path is
+  # copied as a derivation input. Give it a fixed safe store name; content
+  # hashing still distinguishes different lockfiles.
+  npmLockfileSrc =
+    if npmLockfileFinal == null then
+      null
+    else
+      builtins.path {
+        path = npmLockfileFinal;
+        name = "dsh-plugin-package-lock.json";
+      };
+
   # An explicit argument wins over the lock, and a lock entry wins over the
   # placeholder hash whose failed build prints the real one.
   depHash =
@@ -276,14 +294,18 @@ let
     hash = hashFinal;
   };
 
-  # Registry tarball with an injected package-lock.json (when upstream ships
-  # none and the lock supplies one).
+  # A fetched tree (registry tarball or GitHub source) with an injected
+  # package-lock.json when it ships none. For a GitHub source the generator
+  # resolves the lock next to the plugin lock; injecting it here lets the
+  # normal npm offline path build that tree too.
   srcWithLock =
-    if hasRegistry && npmLockfileFinal != null then
-      runCommand "dsh-plugin-src-${lib.strings.sanitizeDerivationName npmName}-${npmVersionFinal}-locked" { } ''
+    if npmLockfileFinal != null then
+      runCommand "dsh-plugin-src-${lib.strings.sanitizeDerivationName (
+        if hasRegistry then npmName else if pname != null then pname else "source"
+      )}-locked" { } ''
         mkdir -p $out
         cp -r ${rawSrc}/. $out/
-        cp ${npmLockfileFinal} $out/package-lock.json
+        cp ${npmLockfileSrc} $out/package-lock.json
         chmod -R u+w $out
       ''
     else
@@ -354,7 +376,7 @@ let
     if hasRegistry then "${npmName}-${npmVersionFinal}" else (baseNameOf (toString source))
   )}"
     {
-      source = if hasRegistry then srcWithLock else rawSrc;
+      source = srcWithLock;
       nativeBuildInputs = [ nodejs_24 ];
       packageRelDir = if packageDir != null then packageDir else "";
     }
@@ -411,7 +433,9 @@ let
     '';
 
   manifest =
-    if dirManifestUsable then
+    if pluginManifest != null then
+      pluginManifest
+    else if dirManifestUsable then
       manifestFrom source (if packageDir != null then source + "/${packageDir}" else source)
     else
       # A registry tarball has to be unpacked before its package.json can be
@@ -437,13 +461,31 @@ let
   # instead of optionalDependencies; npm then hard-fails with EBADPLATFORM on
   # any other platform. Detect that case in the lockfile and only then relax
   # the platform check.
-  npmLockData =
-    if hasRegistry && npmLockfileFinal != null then
-      builtins.fromJSON (builtins.readFile npmLockfileFinal)
+  # Only the non-optional packages carrying a cpu/os constraint matter to
+  # `npmFlagsFinal`. The generated lock records exactly that fact, so
+  # evaluating a fetched tree on a foreign system (or with no network) does
+  # not need to import-from-derivation its package-lock.json just to read it.
+  npmPlatformEntriesFrom = data:
+    let
+      entries = lib.attrValues (data.packages or { });
+    in
+    map (entry: { cpu = entry.cpu or [ ]; os = entry.os or [ ]; }) (
+      lib.filter (
+        entry: !(entry.optional or false) && (entry ? cpu || entry ? os)
+      ) entries
+    );
+
+  npmLockPlatformEntries =
+    if pluginManifest != null && pluginManifest ? npmLockPlatformEntries then
+      pluginManifest.npmLockPlatformEntries
+    else if npmLockfileFinal != null then
+      npmPlatformEntriesFrom (builtins.fromJSON (builtins.readFile npmLockfileSrc))
     else if !hasRegistry && manifest.lockfile == "npm" then
-      builtins.fromJSON (builtins.readFile (rawSrc + "/package-lock.json"))
+      npmPlatformEntriesFrom (
+        builtins.fromJSON (builtins.readFile (rawSrc + "/package-lock.json"))
+      )
     else
-      null;
+      [ ];
 
   nodePlatform =
     {
@@ -454,16 +496,12 @@ let
     .${stdenv.hostPlatform.system} or null;
 
   lockNeedsPlatformRelax =
-    npmLockData != null
-    && nodePlatform != null
+    nodePlatform != null
     && lib.any (
       entry:
-      !(entry.optional or false)
-      && (
-        (entry ? cpu && !(builtins.elem nodePlatform.cpu entry.cpu))
-        || (entry ? os && !(builtins.elem nodePlatform.os entry.os))
-      )
-    ) (lib.attrValues (npmLockData.packages or { }));
+      (entry ? cpu && entry.cpu != [ ] && !(builtins.elem nodePlatform.cpu entry.cpu))
+      || (entry ? os && entry.os != [ ] && !(builtins.elem nodePlatform.os entry.os))
+    ) npmLockPlatformEntries;
 
   npmFlagsFinal =
     if npmFlags != null then
@@ -490,9 +528,23 @@ let
     if !pruneDevDependencies then "" else
     if manifest.lockfile == "pnpm" then
       "\n    (cd ${buildDir} && pnpm prune --prod)"
+    else if manifest.lockfile == "npm" && packageDir != null then
+      # The workspace lockfile is at the source root and dependencies may be
+      # hoisted into the root node_modules, outside the member directory.
+      "\n    npm prune --omit=dev --no-save"
     else if manifest.lockfile == "npm" then
       "\n    (cd ${buildDir} && npm prune --omit=dev)"
     else "";
+
+  # A source tree that declares dependencies but ships no lockfile has no
+  # offline resolution. The generated catalog can name such a plugin before
+  # its lock entry is enriched (the evaluator still gets a derivation), so the
+  # error belongs at build time — failing evaluation here would take the whole
+  # catalog down until every dependency tree had been resolved.
+  depsUnresolved =
+    manifest.lockfile == null
+    && npmLockfileFinal == null
+    && (if hasRegistry then manifest.runtimeDependencyCount else manifest.dependencyCount) > 0;
 
 in
 assert (hasSrc || hasRegistry) || throw "mkDshPlugin: pass `source` or `npmName`";
@@ -505,26 +557,12 @@ assert
     "mkDshPlugin: source package.json has no `name`; pass `pname` explicitly";
 # A GitHub-tracked plugin pins by rev + source hash; its package.json may
 # legitimately carry no version. Leave version empty instead of aborting.
-assert
-  manifest.lockfile != null || npmLockfileFinal != null || (if hasRegistry then manifest.runtimeDependencyCount else manifest.dependencyCount) == 0 || throw ''
-    mkDshPlugin: ${finalName} declares dependencies but no lockfile is available.
-    Nix builds without network, so the dependency tree has to be resolved
-    ahead of time — npm/pnpm cannot honour a semver range here.
-    Supply the resolution you already own:
-      * pass `pluginLock`: scripts/lock-dsh-plugins.py resolves the tree and
-        writes it into the lock entry next to the tarball hash
-      * npm:  npmLockfile = ./package-lock.json
-              (any lock you control; `npm install --package-lock-only` in a
-              package.json that lists this plugin generates one)
-      * pnpm: point `source` at the tree whose pnpm-lock.yaml covers the
-              plugin and pass `pnpmDepsHash`
-      * or vendor the dependencies and drop dependencyCount via `packageDir`.'';
 
 stdenv.mkDerivation (finalAttrs: {
   pname = lib.strings.sanitizeDerivationName finalName;
   version = finalVersion;
 
-  src = if hasRegistry then srcWithLock else rawSrc;
+  src = srcWithLock;
 
   env =
     lib.optionalAttrs (manifest.lockfile == "pnpm") {
@@ -537,7 +575,24 @@ stdenv.mkDerivation (finalAttrs: {
     // env;
 
   preBuild =
-    lib.optionalString (npmRegistry != null) ''
+    lib.optionalString depsUnresolved ''
+      cat >&2 <<'EOF'
+      mkDshPlugin: ${finalName} declares dependencies but no lockfile is available.
+      Nix builds without network, so the dependency tree has to be resolved
+      ahead of time — npm/pnpm cannot honour a semver range here.
+      Supply the resolution you already own:
+        * pass `pluginLock`: scripts/lock-dsh-plugins.py resolves the tree and
+          writes it into the lock entry next to the tarball hash
+        * npm:  npmLockfile = ./package-lock.json
+                (any lock you control; `npm install --package-lock-only` in a
+                package.json that lists this plugin generates one)
+        * pnpm: point `source` at the tree whose pnpm-lock.yaml covers the
+                plugin and pass `pnpmDepsHash`
+        * or vendor the dependencies and drop dependencyCount via `packageDir`.
+      EOF
+      exit 1
+    ''
+    + lib.optionalString (npmRegistry != null) ''
       printf 'registry=%s\n' "$npm_config_registry" > .npmrc
     ''
     + lib.optionalString (nestedPnpmDeps != null) (
@@ -609,10 +664,10 @@ stdenv.mkDerivation (finalAttrs: {
         npmInstallFlags = if npmBuild then "" else "--omit=dev";
         hash = depHash "npmDepsHash" npmDepsHash;
       }
-    else if manifest.lockfile == "npm" then
+    else if manifest.lockfile == "npm" || npmLockfileFinal != null then
       fetchNpmDeps {
         inherit (finalAttrs) pname version;
-        src = source;
+        src = srcWithLock;
         forceEmptyCache = manifest.dependencyCount == 0;
         hash = depHash "npmDepsHash" npmDepsHash;
       }
@@ -637,12 +692,21 @@ stdenv.mkDerivation (finalAttrs: {
   # pnpmBuildHook reads pnpmBuildScript, not npmBuildScript.
   pnpmBuildScript = npmBuildScript;
 
-  # yarn has no ready-made build hook: run the build script explicitly.
+  # yarn has no ready-made build hook: run the build script explicitly. For
+  # an npm workspace member the build hook would run at the repository root
+  # (where `npm ci` must run to see the root lockfile), so run the member's
+  # own script in its package directory instead.
   buildPhase =
     if manifest.lockfile == "yarn" && manifest.hasBuildScript then
       ''
         runHook preBuild
         (cd ${buildDir} && yarn run ${npmBuildScript})
+        runHook postBuild
+      ''
+    else if manifest.lockfile == "npm" && packageDir != null && !finalAttrs.dontNpmBuild then
+      ''
+        runHook preBuild
+        (cd ${buildDir} && npm run ${npmBuildScript} $npmBuildFlags "''${npmBuildFlagsArray[@]}" $npmFlags "''${npmFlagsArray[@]}")
         runHook postBuild
       ''
     else null;
@@ -668,6 +732,31 @@ stdenv.mkDerivation (finalAttrs: {
       ''
         mkdir -p $out
         cp -a ${buildDir}/. $out/
+        ${lib.optionalString (packageDir != null && manifest.lockfile != "pnpm") ''
+        # npm/yarn workspaces hoist dependencies into the repository root's
+        # node_modules, outside the member directory. Merge that tree into
+        # $out (member-local entries win) and turn workspace-package symlinks
+        # into real copies so the result is self-contained.
+        if [ -d node_modules ] && [ "$PWD" != "$(realpath ${buildDir})" ]; then
+          mkdir -p $out/node_modules
+          cp -a --no-clobber node_modules/. $out/node_modules/
+          while IFS= read -r -d "" link; do
+            rel="''${link#node_modules/}"
+            resolved=$(readlink -f "$link" || true)
+            case "$resolved" in
+              "$PWD"/*)
+                case "$resolved" in
+                  "$PWD/node_modules"/*) continue ;;
+                esac
+                rm -f "$out/node_modules/$rel"
+                mkdir -p "$(dirname "$out/node_modules/$rel")"
+                cp -a "$resolved" "$out/node_modules/$rel"
+                ;;
+            esac
+          done < <(find node_modules -type l -print0)
+          find $out/node_modules -type l ! -exec test -e {} \; -delete
+        fi
+        '' }
       ''
     }
 

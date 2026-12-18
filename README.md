@@ -29,6 +29,10 @@ build from npm or any source tree, and **profiles** are managed declaratively.
   package or any source tree — no manual metadata; **`mkDshPlugins`** builds
   a whole set from one declarations file (npm `latest`, GitHub-tracked or
   vendored sources), with versions and hashes frozen in a generated lock,
+- **`pkgs/plugins.index.json`** is a generated Discover format-1 index of
+  every genuine DSH plugin under the GitHub topic `dsh-plugins`; the default
+  catalog builds from it, and a GitHub Action refreshes the index and its
+  lock,
 - **`pkgs/versions.json`** is an append-only hash list; a GitHub Action appends
   new upstream `dsh-v*` releases automatically,
 - **NixOS / Home Manager modules** manage dsh profiles and their plugin lists
@@ -97,16 +101,16 @@ Flake outputs:
 | `packages.<system>.deepseek-harness-<channel>` | `-stable`, `-rc`, `-beta`, `-alpha`: one alias per channel that has a release, same derivation as its version |
 | `packages.<system>.deepseek-harness-git` | the pinned head of upstream's default branch (`pkgs/git.json`) |
 | `apps.<system>.*` | `dsh` — run the CLI without installing; `update-plugin-lock` — regenerate a plugin lock (see [Baking in plugins](#baking-in-plugins)) |
-| `packages.<system>.dsh-plugin-registry` | static npm registry tree built from the curated plugin catalog |
+| `packages.<system>.dsh-plugin-registry` | static npm registry tree built from the default plugin catalog |
 | `legacyPackages.<system>.dshPackageSet` | function `version -> package set` (Nix code only; instantiates one release on demand) |
 | `legacyPackages.<system>.dshPackage` | function `version -> deepseek-harness` derivation (Nix code only) |
 | `legacyPackages.<system>.dshPackageSets.<version>` | package set per release, keyed by the exact version string (each entry is a thunk) |
 | `legacyPackages.<system>.dshPackageSets.latest`, `.latestRc`, …, `.git` | channel shortcuts (newest per pre-release label, plus the branch head) |
-| `legacyPackages.<system>.dshPlugins` | curated plugin catalog (`pkgs/dsh-plugin-declarations.nix` + `pkgs/plugins.lock.json`) |
+| `legacyPackages.<system>.dshPlugins` | default plugin catalog: the generated topic index plus the hand-maintained fixtures, pinned by `pkgs/plugins.lock.json` |
 | `lib.mkDshPluginFor.<system>`, `lib.mkDshPluginsFor.<system>` | plugin builder / plugin-set builder for a named system (pure); `lib.mkDshPlugin` / `lib.mkDshPlugins` are the impure forms |
 | `overlays.default` | `deepseek-harness`, `mkDshPlugin`, `mkDshPlugins` and `dshPackageSets` (version-keyed only — no `latest`/`git` shortcuts) into a pkgs |
 | `nixosModules.default`, `homeModules.default` | declarative profiles and services |
-| `checks.<system>.*` | eleven checks; `plugin-e2e`, `dsh-modules-vm` and `home-manager-module` are the load-bearing ones (see Development) |
+| `checks.<system>.*` | up to thirteen checks (Linux adds the VM and module checks; the registry-tarball check is x86_64-linux only); `plugin-e2e`, `dsh-modules-vm` and `home-manager-module` are the load-bearing ones (see Development) |
 
 Each package set exposes `deepseek-harness` (alias `dsh`), `withPlugins`,
 `mkDshPlugin`, `mkDshPlugins`, and `version`.
@@ -201,6 +205,13 @@ build — a branch head that moved without touching dependencies re-pins in
 seconds. `--jobs N` (default 4) runs the probes that *are* needed side by
 side, `--only a,b` limits a run to named plugins, and
 `--refetch-dep-hashes` ignores the fingerprints and re-derives everything.
+`--source-only` pins only the Git trees and records their manifest snapshots
+(the first, fast pass for a topic-sized catalog); each entry whose
+dependency-store hash is not resolved yet carries `depsPending`, which is
+evaluation-safe and is filled by a later dependency pass. `--max-seconds`
+stops scheduling new probes after a budget and checkpoints the partial lock,
+and `--transport curl` downloads archives without going through the Nix
+daemon.
 
 And turn the whole set into a `pluginList`:
 
@@ -222,9 +233,10 @@ Inside NixOS/Home Manager the overlay shortens this to
 `pkgs.mkDshPlugins { declarations = ./my-plugins.nix; pluginLock = ./plugins.lock.json; }`.
 Re-runs are idempotent; `--check` (add `--online` to also re-resolve moving
 refs) fails when the lock no longer matches the declarations. This
-repository's own catalog (`pkgs/dsh-plugin-declarations.nix` +
-`pkgs/plugins.lock.json`) is maintained exactly this way — the version bot
-regenerates the lock on every run.
+repository's own catalog is maintained the same way, with one extra generated
+input: `pkgs/plugins.index.json` comes from the GitHub topic scan, the
+hand-maintained fixtures stay in `pkgs/dsh-plugin-declarations.nix`, and the
+catalog workflow regenerates `pkgs/plugins.lock.json` on every run.
 
 ### `mkDshPlugin`
 
@@ -270,14 +282,20 @@ still wins over the lock, so a one-off pin needs no lock edit.
 
 Behavior:
 
-- package name/version/description are read from the source's `package.json`
-  (one tiny import-from-derivation read, cached by Nix),
+- for a GitHub tree the generator records the package name/version/description
+  and the npm platform constraints in the lock, so evaluating the catalog needs
+  no import-from-derivation; direct source and tarball picks still read
+  `package.json` with one tiny cached read,
 - the lockfile selects the package manager (pnpm / npm / yarn), built fully
-  offline; a plugin that declares dependencies but ships no lockfile is
-  rejected with instructions,
+  offline; a plugin that declares dependencies but has no lockfile fails at
+  build time with instructions unless `pluginLock` (a generated entry) or
+  `npmLockfile` supplies one,
 - the output is the plugin package directory (`package.json` at `$out`)
   together with its `node_modules` — a self-contained package, the same shape
-  dsh's profile loader expects for out-of-tree bundles,
+  dsh's profile loader expects for out-of-tree bundles. For an npm/yarn
+  workspace member the build script runs in `packageDir` and dependencies
+  hoisted into the workspace root are merged into `$out/node_modules` (the
+  pnpm path uses `pnpm deploy --prod` instead),
 - a pnpm workspace that also builds a **nested** workspace with its own
   lockfile (`vendor/…`, a git submodule) needs its own dependency store:
   `nestedPnpmDeps` is unpacked and `nestedPnpmDir`'s `pnpm-workspace.yaml` is
@@ -308,9 +326,11 @@ the default for every entry in the set. The declaration map is keyed by plugin
 name; each value is one of the three forms above. A `github` entry resolves
 through `pkgs.fetchFromGitHub` from the lock's frozen `rev`/`hash` —
 evaluating without a lock entry (or with a stale one) throws with the
-regenerate command. A GitHub-tracked plugin that declares dependencies must
-ship a dependency lockfile in its tree (same contract as a vendored `source`
-tree); the lock generator refuses to record one that doesn't.
+regenerate command. When a GitHub-tracked plugin declares dependencies but
+ships no lockfile, the lock generator resolves one with npm and records it
+next to the lock (same result as passing `npmLockfile` by hand); if that
+resolution fails, the entry is recorded under `skipped` and the next
+regeneration retries it instead of breaking the rest of the catalog.
 
 Accessible as `lib.mkDshPluginsFor.<system>`, as `pkgs.mkDshPlugins` through
 `overlays.default`, per package set
@@ -440,10 +460,16 @@ rather than a command that would guess.
 
 ## Plugin catalog and registry subscription
 
-`pkgs/dsh-plugin-declarations.nix` is the curated plugin catalog; the flake
-exposes it as `dshPlugins` and builds it into `dsh-plugin-registry` — a
-**static npm registry tree** that dsh's plugin manager can install from (dsh
-registries are npm registries, per its `--registry` handling):
+The default catalog has two sources. `pkgs/plugins.index.json` is a generated
+Discover format-1 index of every genuine DSH bundle under GitHub topic
+`dsh-plugins`; `pkgs/dsh-plugin-declarations.nix` holds the hand-maintained
+fixtures and local additions. `pkgs/dsh-plugin-index-declarations.nix` turns
+the index into pinned Git declarations, `pkgs/dsh-plugin-catalog.nix` merges
+both, and `scripts/lock-dsh-plugins.py` freezes every entry into
+`pkgs/plugins.lock.json`. The flake exposes the result as `dshPlugins` and
+builds it into `dsh-plugin-registry` — a **static npm registry tree** that
+dsh's plugin manager can install from (dsh registries are npm registries, per
+its `--registry` handling):
 
 ```console
 $ nix build .#dsh-plugin-registry
@@ -457,25 +483,70 @@ Each package gets an npm metadata document (`index.json` with
 summarizes the list. `registryBaseUrl` is overridable:
 `dsh-plugin-registry.override { registryBaseUrl = "https://plugins.example.com"; }`.
 
-The catalog is split in two, so a plugin is declared once and pinned once:
+### The generated topic index
+
+`scripts/gen-plugin-index.py` scans the topic, follows workspace declarations
+and monorepo package directories, and emits only repositories whose default
+branch contains a genuine bundle: a non-private `package.json` with a valid
+npm name and exact SemVer version, a non-empty `dsh.bundle.patch` path or
+list, and patch files that exist inside the package and contain more than
+comments. Topic-tagged non-plugins, private workspace shells, invalid
+`engines.dsh` ranges, duplicate npm names and repositories with SHA-256 commit
+ids (Discover format 1 requires a 40-hex commit) are filtered out. Each
+surviving entry is pinned to the exact commit whose manifests and patch files
+were validated, so the index and the lock describe the same tree.
+
+The scanner is deliberately standalone, so a separate public catalog
+repository can run it later; the flake only reads the resulting JSON.
+`scripts/check-plugin-index.py` validates format 1 independently and backs
+the `plugin-index` check. The refresh workflow
+(`.github/workflows/update-plugins.yml`) runs daily and on demand, regenerates
+the index, runs the source lock pass and the budgeted dependency pass, and
+opens a pull request; auto-merge is deferred until CI has passed.
+
+The catalog is split so a plugin is declared once and pinned once:
 
 | File | Holds | Written by |
 | --- | --- | --- |
-| `pkgs/dsh-plugin-declarations.nix` | *what* a plugin is: `npmName`, the tag it tracks (`"latest"`), its source tree, `dshVersionRange` | you |
-| `pkgs/plugins.lock.json` | *which bytes*: resolved version, tarball hash, dependency-store hash, resolved `package-lock.json` | `scripts/lock-dsh-plugins.py` |
+| `pkgs/plugins.index.json` | the generated Discover format-1 topic index: npm names, exact versions, pinned Git commits, package paths and `engines.dsh` | `scripts/gen-plugin-index.py` |
+| `pkgs/dsh-plugin-index-declarations.nix` | adapter from that index to pinned `github` declarations | you |
+| `pkgs/dsh-plugin-declarations.nix` | *what* a hand-maintained plugin is: `npmName`, the tag it tracks (`"latest"`), its source tree, `dshVersionRange` | you |
+| `pkgs/dsh-plugin-catalog.nix` | the merged declaration table (fixtures + generated index) | you |
+| `pkgs/plugins.lock.json` | *which bytes*: resolved version, tarball/tree hash, manifest snapshot, dependency-store hash, resolved `package-lock.json`, `depsPending` and `skipped` entries | `scripts/lock-dsh-plugins.py` |
 
 ```console
-$ ./scripts/lock-dsh-plugins.py           # regenerate after editing a declaration
+$ ./scripts/gen-plugin-index.py --output pkgs/plugins.index.json \
+    --previous pkgs/plugins.index.json --jobs 24
+$ ./scripts/check-plugin-index.py pkgs/plugins.index.json
+$ ./scripts/lock-dsh-plugins.py           # regenerate after any catalog change
 $ ./scripts/lock-dsh-plugins.py --check   # structural drift; no network
-$ ./scripts/lock-dsh-plugins.py --check --online   # also refetch tarball hashes
+$ ./scripts/lock-dsh-plugins.py --check --online   # also refetch moving refs
 ```
 
 A declaration therefore carries no hash and, for a registry plugin, no
-version either. Bumping a plugin is one line plus one regeneration; the
-`plugin-lock` check fails when a declaration has no lock entry, when the lock
-carries a key the declarations no longer have, or when an entry is missing a
-version — and `--check --online` is what compares a recorded tarball hash
-against npm, because the Nix check itself cannot refetch one.
+version either. Bumping a plugin is one declaration change plus one
+regeneration; the `plugin-lock` check fails when a declaration has no lock
+entry, when the lock carries a key the declarations no longer have, or when an
+entry is missing a version — and `--check --online` is what compares a
+recorded tarball hash against npm, because the Nix check itself cannot refetch
+one.
+
+A genuine plugin can still be impossible to package offline (a dependency tree
+npm cannot resolve, a transient fetch failure, a repository that has not
+published a usable lockfile). The generator records that under `skipped`
+instead of aborting the whole catalog; `dsh-plugins.nix` leaves those entries
+out of the buildable set, and the next run retries them. A skipped marker must
+still name a real declaration and cannot overlap a pinned entry — the
+`plugin-lock` check enforces both.
+
+The catalog workflow therefore locks in two passes: `--source-only` pins every
+new or moved tree (rev, hash and manifest) first, then the dependency pass
+fills store hashes under a time budget. An entry left in the `depsPending` state
+still evaluates and is part of `dshPlugins`; only building it before its hash
+is filled fails — with Nix's `got:` hash when the tree already ships a
+lockfile, or with the missing-lockfile instructions when the dependency pass
+has not generated one yet. The next run reuses completed entries and continues
+where the budget stopped.
 
 ### Static version ranges
 
@@ -628,8 +699,9 @@ Checks worth knowing:
 | `plugin-e2e` | a Nix-built plugin, baked in with `pluginList`, mounts through a declarative profile and its patch layer applies in a real `dsh` |
 | `dsh-modules-vm` | a real NixOS VM: `$HOME` expansion, a seeded patch layer surviving a rebuild, `dsh-config-reset` semantics, and an actual agent turn against a fake model endpoint |
 | `home-manager-module` | the generated activation script and systemd unit |
-| `mkDshPlugin-npm`, `mkDshPlugin-pnpm-workspace`, `mkDshPlugin-npm-registry` | the three packaging paths (npm lockfile, pnpm workspace member, registry tarball) |
-| `plugin-lock` | `pluginLock` resolves `npmVersion = "latest"`, the repo lock covers every declaration, and an unpinned plugin is an evaluation error |
+| `mkDshPlugin-npm`, `mkDshPlugin-npm-workspace`, `mkDshPlugin-pnpm-workspace`, `mkDshPlugin-npm-registry` | the four packaging paths (npm lockfile, npm workspace member, pnpm workspace member, registry tarball) |
+| `plugin-index` | `pkgs/plugins.index.json` still validates as Discover format 1 |
+| `plugin-lock` | `pluginLock` resolves `npmVersion = "latest"`, the repo lock covers every declaration (minus `skipped`), skipped markers name real declarations, and an unpinned plugin is an evaluation error |
 | `range-eval` | `dshVersionRange` arithmetic, and that an incompatible plugin is rejected |
 | `plugin-registry`, `git-pin`, `versions-json` | the registry tree, the moving `git` pin, and the release list |
 
@@ -653,8 +725,10 @@ shape to use depends on how much you want to own:
 The lock path is the DRY one, and it is what this repository's own catalog
 uses: the declaration names the package and the tag, the generator resolves
 the version, the tarball hash, the dependency-store hash and — when the
-published tarball declares runtime dependencies but ships no lockfile — a
-`package-lock.json` next to the lock. One regeneration per bump, no digest
+published tarball or a GitHub tree declares dependencies but ships no
+lockfile — a `package-lock.json` next to the lock. A GitHub entry also records
+the resolved manifest snapshot, so evaluating the catalog on a foreign system
+does not need import-from-derivation. One regeneration per bump, no digest
 copied out of a build log, and `plugin-lock` fails CI if the two drift apart.
 
 `package.json` ranges still mean what they always meant, but they cannot be
@@ -710,13 +784,18 @@ and the NixOS/HM modules in `modules/`.
 | `lib/default.nix` | internal helpers: release list, version-name sanitizing, `mkDshPackageSet` |
 | `pkgs/deepseek-harness.nix` | the deepseek-harness package (version + hashes parameterized) |
 | `pkgs/mkDshPlugin.nix` | npm/GitHub → dsh plugin package builder |
-| `pkgs/dsh-plugin-declarations.nix` | the curated catalog's declarations (what a plugin is, no hashes) |
-| `pkgs/plugins.lock.json`, `pkgs/plugin-locks/` | generated pins for those declarations (version, hashes, resolved dependency trees) |
-| `scripts/lock-dsh-plugins.py` | regenerates that lock |
+| `pkgs/plugins.index.json` | generated Discover format-1 index of GitHub topic `dsh-plugins` (action-maintained) |
+| `pkgs/dsh-plugin-index-declarations.nix` | index → pinned `github` declarations adapter |
+| `pkgs/dsh-plugin-declarations.nix` | hand-maintained fixtures and local catalog additions (what a plugin is, no hashes) |
+| `pkgs/dsh-plugin-catalog.nix` | merged default catalog: generated index + hand-maintained declarations |
+| `pkgs/plugins.lock.json`, `pkgs/plugin-locks/` | generated pins for the catalog (versions, hashes, manifests, resolved dependency trees) |
+| `scripts/gen-plugin-index.py` | scans the GitHub topic and writes `pkgs/plugins.index.json` |
+| `scripts/check-plugin-index.py` | standalone Discover format-1 validator |
+| `scripts/lock-dsh-plugins.py` | regenerates the plugin lock |
 | `test/plugins/driver.sh` | generic driver for real-plugin compatibility runs (cases live in `.prefetch/`, never committed) |
 | `test/vm-modules.nix` | NixOS VM test behind `checks.<system>.dsh-modules-vm` |
-| `test/minimal-plugin/`, `test/npm-plugin/`, `test/workspace-plugin/` | fixtures for the three `mkDshPlugin` packaging paths |
-| `pkgs/dsh-plugin-registry.nix`, `pkgs/dsh-registry-writer.js` | static npm registry tree for the curated catalog |
+| `test/minimal-plugin/`, `test/npm-plugin/`, `test/npm-workspace-plugin/`, `test/workspace-plugin/` | fixtures for the four `mkDshPlugin` packaging paths |
+| `pkgs/dsh-plugin-registry.nix`, `pkgs/dsh-registry-writer.js` | static npm registry tree for the default catalog |
 | `pkgs/completions/` | bash/zsh/fish scripts plus the check that drives each shell |
 | `pkgs/versions.json` | the release hash list (append-only, action-maintained) |
 | `pkgs/git.json` | the moving pin for `dshPackageSets.git` (action-maintained) |
@@ -730,3 +809,4 @@ and the NixOS/HM modules in `modules/`.
 | `scripts/prefetch-dsh-version.sh` | hash computation for a release (`--git` for the branch head) |
 | `scripts/merge-versions.py` | versions.json merge helper |
 | `scripts/merge-git.py` | refreshes the `git` pin in place |
+| `.github/workflows/update-plugins.yml` | daily topic scan, index/lock refresh and pull request (action-maintained) |

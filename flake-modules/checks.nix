@@ -62,6 +62,25 @@
               echo $plugin > $out
             '';
 
+        mkDshPlugin-npm-workspace =
+          pkgs.runCommand "dsh-mkplugin-npm-workspace-check"
+            {
+              plugin = set.mkDshPlugin {
+                source = ../test/npm-workspace-plugin;
+                packageDir = "packages/persona";
+                npmDepsHash = "sha256-2cpfzNGyUusbyeXXpOUfpt7JyLoAy+QIUp2pXAu58Bo=";
+              };
+            }
+            ''
+              test -f $plugin/package.json
+              test -f $plugin/dist/marker.js
+              grep -q NIX-DSH-PLUGIN-NPM-WORKSPACE-MARKER $plugin/dist/marker.js
+              # Dependencies are hoisted into the workspace root's node_modules;
+              # the member output has to carry a self-contained copy.
+              test -f $plugin/node_modules/js-yaml/package.json
+              echo $plugin > $out
+            '';
+
         mkDshPlugin-pnpm-workspace =
           pkgs.runCommand "dsh-mkplugin-pnpm-workspace-check"
             {
@@ -79,7 +98,19 @@
               echo $plugin > $out
             '';
 
-        # The curated catalog turns into a servable npm registry tree.
+        # The generated Discover index is validated in-tree so a scanner
+        # regression fails CI even before the lock or registry is evaluated.
+        plugin-index =
+          pkgs.runCommand "dsh-plugin-index-check"
+            {
+              nativeBuildInputs = [ pkgs.python3 ];
+            }
+            ''
+              python3 ${../scripts/check-plugin-index.py} ${../pkgs/plugins.index.json}
+              touch $out
+            '';
+
+        # The default catalog turns into a servable npm registry tree.
         plugin-registry =
           pkgs.runCommand "dsh-plugin-registry-check"
             {
@@ -275,9 +306,19 @@
         plugin-lock =
           let
             # The declaration keys, not the lock's own: comparing the lock
-            # against itself would assert nothing.
-            declarationKeys = builtins.attrNames (
-              import ../pkgs/dsh-plugin-declarations.nix
+            # against itself would assert nothing. A declaration the lock
+            # records under `skipped` (a genuine plugin that cannot be pinned
+            # offline yet) is not in the buildable catalog, so exclude it from
+            # the expected lock keys — but a skipped marker must still name a
+            # declaration that exists.
+            catalog = import ../pkgs/dsh-plugin-catalog.nix;
+            lockData = builtins.fromJSON (builtins.readFile ../pkgs/plugins.lock.json);
+            skipped = lockData.skipped or { };
+            declarationKeys = builtins.filter (
+              name: !(builtins.hasAttr name skipped)
+            ) (builtins.attrNames catalog);
+            skippedKnown = builtins.all (name: builtins.hasAttr name catalog) (
+              builtins.attrNames skipped
             );
             resolved = set.mkDshPlugin {
               npmName = "ms";
@@ -310,6 +351,7 @@
               declarationKeysJson = builtins.toJSON declarationKeys;
               unknownBlocked = if unknownKey.success then "0" else "1";
               latestBlocked = if latestWithoutLock.success then "0" else "1";
+              skippedKnown = if skippedKnown then "1" else "0";
               passAsFile = [ "declarationKeysJson" ];
             }
             ''
@@ -320,15 +362,21 @@
               # no version and no hash.
               jq -e '.plugins.ms.version == "2.1.3"' ${../test/plugin-lock.json} > /dev/null
 
-              # The repository's own lock covers every curated declaration and
+              # The repository's own lock covers every declaration and
               # nothing else, so a new plugin without a regenerated lock (or a
               # stale entry) fails here instead of in a user's build. Compared
               # against the declarations — a lock trivially agrees with itself.
               jq -e --argjson keys "$(cat $declarationKeysJsonPath)" \
                 '(.plugins | keys) == $keys' ${../pkgs/plugins.lock.json} > /dev/null
-              # Every entry carries a version, and every entry that is a
-              # registry plugin carries a tarball hash.
+              test "$skippedKnown" = 1
+              jq -e '((.plugins | keys) + ((.skipped // {}) | keys)) | length == (unique | length)' \
+                ${../pkgs/plugins.lock.json} > /dev/null
+              # Every entry carries a version; a Git-pinned entry also carries
+              # its commit and source hash. Entries still awaiting dependency
+              # enrichment must not pretend to have a store hash.
               jq -e 'all(.plugins[]; has("version"))' ${../pkgs/plugins.lock.json} > /dev/null
+              jq -e 'all(.plugins[] | select(has("rev")); (.rev | test("^[0-9a-f]{40}$")) and (.hash | startswith("sha256-")))' ${../pkgs/plugins.lock.json} > /dev/null
+              jq -e 'all(.plugins[] | select(.depsPending == true); (has("npmDepsHash") or has("pnpmDepsHash") or has("yarnDepsHash")) | not)' ${../pkgs/plugins.lock.json} > /dev/null
 
               # A plugin built from the repository lock came out of its entry.
               test -f $resolvedFromRepoLock/package.json
