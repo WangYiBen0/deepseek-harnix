@@ -72,10 +72,15 @@
 }:
 
 let
-  # A plugin's static compatibility gate, resolved from its passthru (what
-  # `mkDshPlugin` sets) or a plain attribute for foreign derivations.
-  pluginRange =
-    plugin: plugin.passthru.dshVersionRange or plugin.dshVersionRange or null;
+  # A plugin's static compatibility requirements, resolved from its passthru
+  # (what `mkDshPlugin` sets) or a plain attribute for foreign derivations.
+  pluginRanges =
+    plugin:
+    let
+      passthru = plugin.passthru or { };
+      single = passthru.dshVersionRange or plugin.dshVersionRange or null;
+    in
+    passthru.dshVersionRanges or (if single == null then [ ] else [ single ]);
 
   checkedPluginList =
     if rangeChecker == null then
@@ -84,13 +89,13 @@ let
       map (
         plugin:
         let
-          range = pluginRange plugin;
+          ranges = pluginRanges plugin;
         in
-        if range == null then
+        if ranges == [ ] then
           plugin
         else
-          assert rangeChecker version range
-            || throw "plugin ${plugin.pnpmName or plugin.pname or plugin.name} requires dsh ${range}, but this package is ${version}";
+          assert lib.all (rangeChecker version) ranges
+            || throw "plugin ${plugin.pnpmName or plugin.pname or plugin.name} requires dsh ${lib.concatStringsSep " && " ranges}, but this package is ${version}";
           plugin
       ) pluginList;
 

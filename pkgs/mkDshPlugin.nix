@@ -171,6 +171,7 @@
 
 
 let
+  flakelib = import ../lib { inherit lib; };
   hasSrc = source != null;
   hasRegistry = npmName != null;
 
@@ -360,6 +361,11 @@ let
       dependencyCount = count (packageJson.dependencies or null) + count (packageJson.devDependencies or null);
       runtimeDependencyCount = count (packageJson.dependencies or null);
       pnpmAutoInstallPeers = if peerValue == null then null else builtins.elemAt peerValue 0 == "true";
+      # Static harness-compatibility declaration. Kept in the snapshot so
+      # `dshRequirements` can be derived without re-reading a fetched tree.
+      engines = packageJson.engines or { };
+      peerDependencies = packageJson.peerDependencies or { };
+      peerDependenciesMeta = packageJson.peerDependenciesMeta or { };
     };
 
   # A plain path is read directly.
@@ -427,6 +433,11 @@ let
           // runtime only: what consumers of a published tarball need
           runtimeDependencyCount: count(manifest.dependencies),
           pnpmAutoInstallPeers,
+          // Static harness-compatibility declaration, mirrored from
+          // `manifestFrom` so both snapshot paths carry the same fields.
+          engines: manifest.engines ?? {},
+          peerDependencies: manifest.peerDependencies ?? {},
+          peerDependenciesMeta: manifest.peerDependenciesMeta ?? {},
         };
         fs.writeFileSync(out, JSON.stringify(result, null, 2));
       ' "$pkg_dir" "$source" "$out"
@@ -442,6 +453,36 @@ let
       # read, which only a build can do (`fetchTarball` hashes the unpacked
       # tree, not the tarball we pinned).
       builtins.fromJSON (builtins.readFile manifestDrv);
+
+  # Static compatibility requirements derived from the plugin's own manifest,
+  # in addition to any `dshVersionRange` the declaration sets. Every entry in
+  # `ranges` must admit the harness version. A declaration range and manifest
+  # requirements are both kept: the declaration may narrow a broad `engines`
+  # range, while the manifest's peer ranges still describe what it compiles
+  # against.
+  manifestRequirements = flakelib.requirementsFromManifest manifest;
+  dshRequirements =
+    let
+      declared = lib.optional (dshVersionRange != null) dshVersionRange;
+      ranges = lib.unique (declared ++ manifestRequirements.ranges);
+    in
+    {
+      inherit ranges;
+      source =
+        if manifestRequirements.source != null then manifestRequirements.source
+        else if dshVersionRange != null then "declaration"
+        else null;
+      declarationRange = dshVersionRange;
+      manifest = manifestRequirements;
+    };
+  dshVersionRanges = dshRequirements.ranges;
+  dshVersionRangeFinal =
+    if dshVersionRange != null then
+      dshVersionRange
+    else if builtins.length dshVersionRanges == 1 then
+      builtins.head dshVersionRanges
+    else
+      null;
 
   finalName =
     if pname != null then
@@ -784,7 +825,8 @@ stdenv.mkDerivation (finalAttrs: {
     # for callers that want the raw file.
     manifest = manifestDrv;
     manifestInfo = manifest;
-    inherit dshVersionRange;
+    dshVersionRange = dshVersionRangeFinal;
+    inherit dshRequirements dshVersionRanges;
     # The lock entry this plugin resolved from, so a lock refresher can tell
     # which declarations still need one and which are already pinned.
     inherit lockKeyFinal npmVersionFinal;

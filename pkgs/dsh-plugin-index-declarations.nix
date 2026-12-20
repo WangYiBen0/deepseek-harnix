@@ -1,10 +1,13 @@
-# Turn the generated Discover format-1 plugin index into plugin declarations.
+# Turn the Discover format-1 plugin index published by
+# WangYiBen0/dsh-plugin-index into plugin declarations.
 #
-# The index is the machine-generated manifest (scripts/gen-plugin-index.py):
-# every entry carries its npm name, exact version, pinned Git source commit
-# and optional package directory / engines.dsh range. This adapter keeps that
-# data as the single source for the default catalog instead of checking in a
-# second generated Nix file.
+# The index is the machine-generated manifest (written by that repository's
+# `scripts/gen-plugin-index.py` and validated before publication): every entry
+# carries its npm name, exact version, pinned Git source commit and optional
+# package directory / engines.dsh range. Its npm names come from each accepted
+# package's own `package.json` `name`, never from repository slugs. This
+# adapter keeps the vendored snapshot as the single source for the default
+# catalog instead of checking in a second generated Nix file.
 { index ? ./plugins.index.json }:
 
 let
