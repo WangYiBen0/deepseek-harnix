@@ -804,7 +804,11 @@ def github_entry(
     # Same rev does not mean the same build inputs: the declaration chooses
     # which package in the tree is the plugin (`packageDir`), whether git
     # submodules come with it (`fetchSubmodules`), and whether a nested pnpm
-    # store is needed. Reuse only when every one of those matches.
+    # store is needed. Reuse only when every one of those matches. The manifest
+    # snapshot must also carry the fields static compatibility requirements
+    # derive from; entries written before those fields existed are refreshed
+    # once rather than reused without them.
+    old_manifest = (old.get("manifest") or { }) if old else { }
     if (
         old
         and old.get("rev") == rev
@@ -821,8 +825,10 @@ def github_entry(
         and old.get("fetcherVersions") == fetcher_fingerprint()
         and not REFETCH_DEP_HASHES
         and (not old.get("depsPending") or SOURCE_ONLY)
+        and isinstance(old_manifest.get("engines"), dict)
+        and isinstance(old_manifest.get("peerDependencies"), dict)
+        and isinstance(old_manifest.get("peerDependenciesMeta"), dict)
     ):
-        old_manifest = old.get("manifest") or { }
         old_lockfile = old_manifest.get("lockfile")
         # A lockfile (even one with zero dependencies) makes mkDshPlugin
         # fetch a dependency-store hash, while a tree with dependencies and
@@ -997,6 +1003,12 @@ def github_entry(
         "runtimeDependencyCount": len(deps) if isinstance(deps, dict) else 0,
         "pnpmAutoInstallPeers": pnpm_auto_install_peers,
         "npmLockPlatformEntries": npm_lock_platform_entries,
+        # Static compatibility requirements are derived from these fields at
+        # evaluation time, so a fetched tree never needs an IFD package.json
+        # read to prove it admits a harness version.
+        "engines": manifest.get("engines") if isinstance(manifest.get("engines"), dict) else {},
+        "peerDependencies": manifest.get("peerDependencies") if isinstance(manifest.get("peerDependencies"), dict) else {},
+        "peerDependenciesMeta": manifest.get("peerDependenciesMeta") if isinstance(manifest.get("peerDependenciesMeta"), dict) else {},
     }
     if decl.get("version") is not None:
         entry["version"] = decl["version"]

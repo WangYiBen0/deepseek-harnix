@@ -23,45 +23,44 @@ let
   upperFirst =
     s: (lib.toUpper (builtins.substring 0 1 s)) + (builtins.substring 1 (builtins.stringLength s) s);
 
-  # Native flake package names for the default plugin catalog. Catalog keys
-  # are npm names, so scoped ones carry `@`/`/` and some carry `.`; flatten
-  # those to a plain CLI-friendly slug. If two keys collapse to the same slug
-  # (for example `@dsh/plugin-manager` and `dsh-plugin-manager`) or a slug is
-  # already a fixed package name (`dsh-plugin-registry`), append a short
-  # deterministic hash of the original key so every plugin stays addressable.
-  pluginPackageName =
-    key:
-    let
-      withoutScope = lib.removePrefix "@" key;
-      slugChar = c: if builtins.match "[A-Za-z0-9_-]" c != null then c else "-";
-    in
-    "dsh-plugin-" + lib.concatStrings (map slugChar (lib.stringToCharacters withoutScope));
-
-  pluginPackagesFor =
+  # The default plugin catalog as a nested attrset, keyed the way npm names
+  # are: `@scope/package` becomes `<scope>.<package>`, and unscoped packages
+  # live under `unscoped.<package>`. Keeping the scope as an attribute level
+  # (rather than flattening to `dsh-plugin-<slug>`) avoids collisions between
+  # `@dsh/plugin-manager` and `dsh-plugin-manager`, and keeps an unscoped
+  # plugin named like a scope (`dsh-ssh` / `@dsh-ssh/dsh-ssh`) addressable
+  # without a hash suffix.
+  pluginTreeFor =
     pkgs:
     let
-      entries = lib.mapAttrsToList (key: plugin: {
-        inherit key plugin;
-        base = pluginPackageName key;
-      }) (catalogFor pkgs);
-      groups = lib.groupBy (e: e.base) entries;
-      reserved = [ "dsh-plugin-registry" ];
-      nameOf =
-        e:
-        if builtins.length groups.${e.base} == 1 && !(builtins.elem e.base reserved) then
-          e.base
-        else
-          "${e.base}-${builtins.substring 0 12 (builtins.hashString "sha256" e.key)}";
-      named = map (e: {
-        name = nameOf e;
-        inherit (e) plugin;
-      }) entries;
-      names = map (x: x.name) named;
+      catalog = catalogFor pkgs;
+      isScoped = key: lib.hasPrefix "@" key;
+      scoped = lib.filterAttrs (key: _: isScoped key) catalog;
+      unscoped = lib.filterAttrs (key: _: !isScoped key) catalog;
+      splitScoped =
+        key:
+        let
+          parts = lib.splitString "/" (lib.removePrefix "@" key);
+        in
+        {
+          scope = lib.head parts;
+          package = lib.elemAt parts 1;
+        };
+      scopedTree = lib.foldl' (
+        acc: key:
+        let
+          inherit (splitScoped key) scope package;
+        in
+        acc
+        // {
+          ${scope} = (acc.${scope} or { }) // { ${package} = catalog.${key}; };
+        }
+      ) { } (builtins.attrNames scoped);
     in
-    if builtins.length names != builtins.length (lib.unique names) then
-      throw "packages.nix: plugin package name collision in the default catalog"
+    if scopedTree ? unscoped then
+      throw "packages.nix: a plugin scope literally named `unscoped` collides with the unscoped namespace"
     else
-      lib.listToAttrs (map (x: lib.nameValuePair x.name x.plugin) named);
+      scopedTree // { unscoped = unscoped; };
 
   # The `git` package set: the pinned head of the upstream branch (see
   # pkgs/unstable.json), so this builds the git repository rather than a
@@ -139,7 +138,11 @@ in
           map (release: lib.nameValuePair release.version (packageSetFor pkgs release.version)) flakelib.releases
         );
 
-        dshPlugins = catalogFor pkgs;
+        # Nested by npm scope/package: scoped plugins are
+        # `dshPlugins.<scope>.<package>` (for example
+        # `dshPlugins.dsh.plugin-manager`), unscoped ones
+        # `dshPlugins.unscoped.<package>`.
+        dshPlugins = pluginTreeFor pkgs;
       }
     );
   };
@@ -164,11 +167,10 @@ in
           plugins = catalogFor pkgs;
         };
       }
-      # Every default-catalog plugin as a first-class native Nix package:
-      # `nix build .#dsh-plugin-<slug>`. The values are thunks, so naming a
-      # package evaluates only that plugin; the raw npm-name catalog remains
-      # available as `legacyPackages.<system>.dshPlugins`.
-      // pluginPackagesFor pkgs
+      # One alias per channel plus the branch head keeps `packages` small:
+      # per-release sets and the plugin catalog stay under `legacyPackages`
+      # (see above). The catalog has thousands of entries, so exposing each
+      # plugin here would make `nix flake show`/`check` enumerate them all.
       // channelPackages pkgs;
 
       apps = {

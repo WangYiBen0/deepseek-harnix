@@ -86,7 +86,7 @@ let
   # Static plugin/harness compatibility gate, mirroring the package-set
   # helpers. Kept here rather than only in the NixOS module so the Home
   # Manager path — which has no `assertions` option — fails identically.
-  rangeChecker = (import ../lib { inherit lib; }).dshSatisfiesRange;
+  flakelib = import ../lib { inherit lib; };
 
   incompatiblePlugins =
     if dshVersion == null then
@@ -95,10 +95,10 @@ let
       lib.concatMap (
         plugin:
         let
-          range = plugin.passthru.dshVersionRange or plugin.dshVersionRange or null;
+          ranges = flakelib.pluginDshRanges plugin;
         in
-        lib.optional (range != null && !(rangeChecker dshVersion range)) {
-          inherit range;
+        lib.optional (!flakelib.pluginDshCompatible dshVersion plugin) {
+          inherit ranges;
           pluginName = plugin.pnpmName or plugin.pname or plugin.name;
         }
       ) orderedPlugins;
@@ -109,7 +109,9 @@ assert lib.assertMsg (
 assert
   lib.assertMsg (incompatiblePlugins == [ ]) (
     "dsh profile ${name}: plugin(s) do not admit dsh ${toString dshVersion}: "
-    + lib.concatMapStringsSep ", " (p: "${p.pluginName} requires ${p.range}") incompatiblePlugins
+    + lib.concatMapStringsSep ", " (
+      p: "${p.pluginName} requires ${lib.concatStringsSep " && " p.ranges}"
+    ) incompatiblePlugins
   );
 pkgs.runCommand "dsh-profile-${lib.strings.sanitizeDerivationName name}"
   {
