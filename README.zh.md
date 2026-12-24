@@ -493,8 +493,7 @@ flake 将发布出来的 `plugins.index.json` 作为 `pkgs/plugins.index.json`
 
 ```console
 # 从 WangYiBen0/dsh-plugin-index 刷新快照，然后固定目录：
-$ curl -fsSL https://raw.githubusercontent.com/WangYiBen0/dsh-plugin-index/main/plugins.index.json \
-    -o pkgs/plugins.index.json
+$ curl -fsSL https://wangyiben0.github.io/dsh-plugin-index/index.json -o pkgs/plugins.index.json
 $ ./scripts/lock-dsh-plugins.py           # 修改目录后重新生成
 $ ./scripts/lock-dsh-plugins.py --check   # 结构性漂移，无网络
 $ ./scripts/lock-dsh-plugins.py --check --online   # 同时重新解析移动引用
