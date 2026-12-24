@@ -1,0 +1,139 @@
+# Keep the default dsh plugin catalog in step with GitHub topic dsh-plugins.
+#
+# WangYiBen0/dsh-plugin-index scans the topic, filters out topic-tagged
+# repositories that are not genuine DSH bundles, validates Discover format 1,
+# and publishes plugins.index.json. This repository vendors the latest
+# validated snapshot as pkgs/plugins.index.json and
+# scripts/lock-dsh-plugins.py freezes every pinned Git tree plus its
+# dependency-store hash into pkgs/plugins.lock.json. The result lands as a
+# pull request because main requires one.
+name: Update dsh plugin catalog
+
+on:
+  schedule:
+    # Daily, well clear of the upstream release refresh.
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: update-dsh-plugins
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: cachix/install-nix-action@v32.1.0
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch the published Discover plugin index
+        run: |
+          set -euo pipefail
+          # Generation and format-1 validation live in the external catalog
+          # repository; this repo only vendors its published snapshot so the
+          # flake builds from a pinned Git tree without network at evaluation.
+          tmp=pkgs/plugins.index.json.tmp
+          trap 'rm -f "$tmp"' EXIT
+          curl -fsSL --retry 5 --retry-delay 2 \
+            https://wangyiben0.github.io/dsh-plugin-index/index.json \
+            -o "$tmp"
+          mv "$tmp" pkgs/plugins.index.json
+          trap - EXIT
+
+      - name: Refresh the plugin lock
+        run: |
+          set -euo pipefail
+          # create-pull-request `git add`s every add-paths entry; the dir for
+          # generated dependency lockfiles may not exist yet.
+          mkdir -p pkgs/plugin-locks
+          # Source pins first: every new/changed Git tree gets its rev, tree
+          # hash and manifest before any dependency work, so the catalog and
+          # its lock stay evaluable even if the dependency pass is cut short.
+          python3 scripts/lock-dsh-plugins.py --source-only --transport curl --jobs 24 --max-seconds 3600
+          # Dependency-store hashes need npm/pnpm, which is what makes a full
+          # pass over a topic-sized catalog long. A budgeted pass checkpoints
+          # progress; the next run reuses completed entries and continues.
+          python3 scripts/lock-dsh-plugins.py --transport curl --jobs 8 --max-seconds 14400
+
+      - name: Detect changes
+        id: diff
+        run: |
+          set -euo pipefail
+          # `git status` rather than `git diff`: the dependency pass creates
+          # new generated lockfiles under pkgs/plugin-locks as untracked files,
+          # and `git diff` would not notice them.
+          if [ -z "$(git status --porcelain -- pkgs/plugins.index.json pkgs/plugins.lock.json pkgs/plugin-locks)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            count=$(python3 -c 'import json; print(len(json.load(open("pkgs/plugins.index.json"))["plugins"]))')
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "count=$count" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate pull request token
+        if: steps.diff.outputs.changed == 'true'
+        id: pr-token
+        uses: actions/create-github-app-token@v3.4.0
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Open pull request
+        if: steps.diff.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v8.1.3
+        with:
+          # The App token, not the default GITHUB_TOKEN: a branch pushed with
+          # GITHUB_TOKEN triggers no workflows, so CI would never run on the
+          # pull request and auto-merge could never fire.
+          token: ${{ steps.pr-token.outputs.token }}
+          branch: chore/update-dsh-plugins
+          delete-branch: true
+          title: "chore(plugins): refresh topic catalog (${{ steps.diff.outputs.count }} plugins)"
+          author: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          committer: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          body: |
+            Refreshed the generated plugin catalog from GitHub topic `dsh-plugins`.
+
+            - `pkgs/plugins.index.json` is the validated Discover format-1
+              snapshot published by `WangYiBen0/dsh-plugin-index`, which owns
+              the topic scan and validation. Each entry's npm name comes from
+              its accepted package's `package.json` `name`, not the repo slug.
+            - `pkgs/plugins.lock.json` pins every indexed Git commit, tree hash
+              and manifest snapshot via `scripts/lock-dsh-plugins.py`; its
+              budgeted dependency pass fills dependency-store hashes
+              incrementally, leaving remaining entries in the evaluable
+              `depsPending` state for the next run.
+            - `pkgs/plugin-locks/` holds lockfiles generated when a plugin
+              needs a dependency tree; entries that could not be resolved are
+              recorded under `skipped` and retried on the next run.
+          add-paths: |
+            pkgs/plugins.index.json
+            pkgs/plugins.lock.json
+            pkgs/plugin-locks
+          commit-message: |
+            chore(plugins): refresh topic catalog
+
+            Fetch the validated index published by
+            WangYiBen0/dsh-plugin-index and regenerate the plugin lock with
+            scripts/lock-dsh-plugins.py.
+
+      - name: Enable auto-merge
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.pr-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          branch=chore/update-dsh-plugins
+          if [ "$(gh pr view "$branch" --json autoMergeRequest --jq '.autoMergeRequest != null')" = "true" ]; then
+            echo "auto-merge is already enabled for $branch"
+            exit 0
+          fi
+          gh pr merge "$branch" --auto --rebase

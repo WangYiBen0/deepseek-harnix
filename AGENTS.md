@@ -16,16 +16,17 @@ Layout, in one line each:
 | --- | --- |
 | `flake.nix` | inputs and `flake-parts.lib.mkFlake`; nothing else |
 | `flake-modules/` | flake output wiring (`packages.nix`, `overlays.nix`, `checks.nix`, `modules.nix`, `lib.nix`) |
-| `lib/default.nix` | internal helpers: release list, version comparison, `mkDshPackageSet`, the `dshVersionRange` evaluator |
+| `lib/default.nix` | internal helpers: release list, version comparison, `mkDshPackageSet`, and the static dsh requirement/range evaluator |
 | `pkgs/deepseek-harness.nix` | the `dsh` derivation, parameterized by version + hashes |
 | `pkgs/mkDshPlugin.nix` | out-of-tree plugin ("bundle") builder |
 | `pkgs/dsh-plugins.nix` | builds a plugin *set* from a declarations map + lock (see below) |
-| `pkgs/dsh-plugin-declarations.nix` | curated plugin catalog: what each plugin *is* (no hashes) |
-| `pkgs/plugins.lock.json`, `pkgs/plugin-locks/` | generated pins for those declarations (version, hashes, resolved trees) |
+| `pkgs/plugins.index.json` | vendored snapshot of the Discover format-1 topic index published by `WangYiBen0/dsh-plugin-index` |
+| `pkgs/dsh-plugin-declarations.nix` | hand-maintained plugin catalog entries and fixtures: what each plugin *is* (no hashes) |
+| `pkgs/plugins.lock.json`, `pkgs/plugin-locks/` | generated pins for the catalog declarations (version, hashes, resolved trees) |
 | `pkgs/dsh-plugin-registry.nix` | static npm registry tree built from that catalog |
 | `modules/` | NixOS and Home Manager modules, plus the profile template/sync machinery |
-| `test/` | fixtures and the NixOS VM test |
-| `scripts/` | hash prefetching and JSON merge helpers, run by CI and by hand |
+| `test/` | fixtures (including `peer-plugin/` for manifest-derived requirements) and the NixOS VM test |
+| `scripts/` | plugin-lock generation, hash prefetching and JSON merge helpers, run by CI and by hand |
 
 ## The single most important rule
 
@@ -191,8 +192,21 @@ behaviour, so when semantics change, update the test in the same commit.
 
 ### Plugin compatibility gate
 
-A plugin may declare `dshVersionRange`. It must be enforced at evaluation
-time on every path where the plugin meets a harness version:
+A plugin's harness requirements come from two static sources: a
+`dshVersionRange` on the declaration/builder call, and requirements derived
+from the plugin manifest — `engines.dsh` if present (it decides alone and
+peers are ignored), otherwise every `@deepseek-ai/dsh` or `@deepseek-ai/dsh-*`
+range in `peerDependencies` (the workspace spellings `workspace:^`,
+`workspace:~` and `workspace:*` always match). When a declaration range exists,
+all of its ranges plus the manifest-derived ranges must admit the harness
+version. `dshSatisfiesRange` mirrors dsh's `semver.satisfies(...,
+{ includePrerelease: true })` admission over the documented syntax subset;
+empty, malformed or unsupported ranges are unmet. The derived values are
+exposed as `dshRequirements` / `dshVersionRanges`; `pluginDshRanges` and
+`pluginDshCompatible` are the shared readers.
+
+The gate must be enforced at evaluation time on every path where a plugin
+meets a harness version:
 
 - `dshPackageSets.<v>.withPlugins [ … ]`;
 - `.deepseek-harness.override { pluginList = …; }` — enforced by the package
@@ -216,20 +230,31 @@ The option is `source` for a source tree (not `src`; there is no alias). Keep
 
 ### Declarations and the generated lock
 
-A plugin is declared once (`pkgs/dsh-plugin-declarations.nix`) and pinned once
-(`pkgs/plugins.lock.json`). There are three declaration forms: a registry
-plugin (`npmName`, optionally `npmVersion = "latest"` — "the version the lock
-froze"), a GitHub-tracked plugin (`github = "owner/repo"` or
-`{ owner, repo, branch }` — the branch head, the plugin analogue of
-`pkgs/git.json`, pinned as `rev` + unpacked-tree `hash`), or a vendored
-`source` tree. The declaration carries no hash and, for a registry plugin, no
-version either. Never hand-edit the lock: run `scripts/lock-dsh-plugins.py`
-(or `nix run .#update-plugin-lock`), which resolves each declaration through
-npm or `git ls-remote` + `nix store prefetch-file --unpack`, derives the
-dependency-store hash from a deliberately failing build, and writes any needed
-`package-lock.json` under `pkgs/plugin-locks/`. `--check` (add `--online` to
-refetch tarball hashes and re-resolve GitHub heads) is the drift gate; the
-`plugin-lock` check enforces the same pairing in CI.
+Hand-maintained plugins are declared in `pkgs/dsh-plugin-declarations.nix`;
+the default catalog also merges one declaration per entry of the vendored
+`pkgs/plugins.index.json` snapshot. The index's **generation and Discover
+format-1 validation live in the separate `WangYiBen0/dsh-plugin-index`
+repository**, not here: each entry's npm name comes from the accepted
+package's own `package.json` `name` (never the repository slug), and the
+update workflow only fetches the validated snapshot before locking. Do not
+reintroduce an in-repo scanner/validator.
+
+A plugin is declared once and pinned once in `pkgs/plugins.lock.json`. There
+are three declaration forms: a registry plugin (`npmName`, optionally
+`npmVersion = "latest"` — "the version the lock froze"), a GitHub-tracked
+plugin (`github = "owner/repo"` or `{ owner, repo, branch }` — the branch
+head, the plugin analogue of `pkgs/git.json`, pinned as `rev` + unpacked-tree
+`hash`), or a vendored `source` tree. The declaration carries no hash and, for
+a registry plugin, no version either. Never hand-edit the lock: run
+`scripts/lock-dsh-plugins.py` (or `nix run .#update-plugin-lock`), which
+resolves each declaration through npm or `git ls-remote` + `nix store
+prefetch-file --unpack`, derives the dependency-store hash from a deliberately
+failing build, and writes any needed `package-lock.json` under
+`pkgs/plugin-locks/`. `--check` (add `--online` to refetch tarball hashes and
+re-resolve GitHub heads) is the drift gate; the `plugin-lock` check enforces
+the same pairing in CI. The lock manifest snapshot also carries `engines` and
+`peerDependencies` fields so requirement derivation needs no import-from-
+derivation at evaluation time.
 
 `pkgs/dsh-plugins.nix` turns a declarations map + lock into a plugin set:
 `lib.mkDshPluginsFor.<system>` (pure), `pkgs.mkDshPlugins` (overlay), per

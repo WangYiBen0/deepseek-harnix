@@ -23,6 +23,45 @@ let
   upperFirst =
     s: (lib.toUpper (builtins.substring 0 1 s)) + (builtins.substring 1 (builtins.stringLength s) s);
 
+  # The default plugin catalog as a nested attrset, keyed the way npm names
+  # are: `@scope/package` becomes `<scope>.<package>`, and unscoped packages
+  # live under `unscoped.<package>`. Keeping the scope as an attribute level
+  # (rather than flattening to `dsh-plugin-<slug>`) avoids collisions between
+  # `@dsh/plugin-manager` and `dsh-plugin-manager`, and keeps an unscoped
+  # plugin named like a scope (`dsh-ssh` / `@dsh-ssh/dsh-ssh`) addressable
+  # without a hash suffix.
+  pluginTreeFor =
+    pkgs:
+    let
+      catalog = catalogFor pkgs;
+      isScoped = key: lib.hasPrefix "@" key;
+      scoped = lib.filterAttrs (key: _: isScoped key) catalog;
+      unscoped = lib.filterAttrs (key: _: !isScoped key) catalog;
+      splitScoped =
+        key:
+        let
+          parts = lib.splitString "/" (lib.removePrefix "@" key);
+        in
+        {
+          scope = lib.head parts;
+          package = lib.elemAt parts 1;
+        };
+      scopedTree = lib.foldl' (
+        acc: key:
+        let
+          inherit (splitScoped key) scope package;
+        in
+        acc
+        // {
+          ${scope} = (acc.${scope} or { }) // { ${package} = catalog.${key}; };
+        }
+      ) { } (builtins.attrNames scoped);
+    in
+    if scopedTree ? unscoped then
+      throw "packages.nix: a plugin scope literally named `unscoped` collides with the unscoped namespace"
+    else
+      scopedTree // { unscoped = unscoped; };
+
   # The `git` package set: the pinned head of the upstream branch (see
   # pkgs/unstable.json), so this builds the git repository rather than a
   # released tag. It used to be spelled `unstable`; the name says what the
@@ -68,7 +107,7 @@ let
 in
 {
   flake = {
-    # Per-release package sets and the curated plugin catalog are plain data,
+    # Per-release package sets and the default plugin catalog are plain data,
     # not derivations, so they live under `legacyPackages` — the flake schema
     # has no slot for them, and inventing a top-level output makes
     # `nix flake show` render it as "unknown" and flake checkers warn.
@@ -99,7 +138,11 @@ in
           map (release: lib.nameValuePair release.version (packageSetFor pkgs release.version)) flakelib.releases
         );
 
-        dshPlugins = catalogFor pkgs;
+        # Nested by npm scope/package: scoped plugins are
+        # `dshPlugins.<scope>.<package>` (for example
+        # `dshPlugins.dsh.plugin-manager`), unscoped ones
+        # `dshPlugins.unscoped.<package>`.
+        dshPlugins = pluginTreeFor pkgs;
       }
     );
   };
@@ -118,17 +161,17 @@ in
         default = config.packages.deepseek-harness;
         deepseek-harness-git = (gitSetFor pkgs).deepseek-harness;
 
-        # Static npm registry tree built from the curated catalog — the
+        # Static npm registry tree built from the default catalog — the
         # plugin-manager "subscription link".
         dsh-plugin-registry = pkgs.callPackage ../pkgs/dsh-plugin-registry.nix {
           plugins = catalogFor pkgs;
         };
-
-        # Individual plugins from the curated catalog, exposed as first-class
-        # flake packages so they can be built with `nix build .#<plugin-name>`
-        # without pulling the whole registry or harness.
-      } // lib.mapAttrs' (name: plugin: lib.nameValuePair "dsh-plugin-${name}" plugin) (catalogFor pkgs)
-        // channelPackages pkgs;
+      }
+      # One alias per channel plus the branch head keeps `packages` small:
+      # per-release sets and the plugin catalog stay under `legacyPackages`
+      # (see above). The catalog has thousands of entries, so exposing each
+      # plugin here would make `nix flake show`/`check` enumerate them all.
+      // channelPackages pkgs;
 
       apps = {
         dsh = {

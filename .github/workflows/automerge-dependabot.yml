@@ -29,8 +29,7 @@ jobs:
       - name: Enable auto-rebase merge
         env:
           GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
-        run: gh pr merge --auto --rebase "$PR_URL"
+        run: gh pr merge --auto --rebase "${{ github.event.pull_request.html_url }}"
         # A rebase in-flight from a previous run or a just-started check
         # both surface as failures here; they are retried by the next
         # synchronize event, so they must not fail the workflow.
-        continue-on-error: true
