@@ -43,7 +43,7 @@ jobs:
           tmp=pkgs/plugins.index.json.tmp
           trap 'rm -f "$tmp"' EXIT
           curl -fsSL --retry 5 --retry-delay 2 \
-            https://raw.githubusercontent.com/WangYiBen0/dsh-plugin-index/main/plugins.index.json \
+            https://wangyiben0.github.io/dsh-plugin-index/index.json \
             -o "$tmp"
           mv "$tmp" pkgs/plugins.index.json
           trap - EXIT

@@ -533,8 +533,7 @@ The catalog is split so a plugin is declared once and pinned once:
 
 ```console
 # Refresh the snapshot from WangYiBen0/dsh-plugin-index, then pin the catalog:
-$ curl -fsSL https://raw.githubusercontent.com/WangYiBen0/dsh-plugin-index/main/plugins.index.json \
-    -o pkgs/plugins.index.json
+$ curl -fsSL https://wangyiben0.github.io/dsh-plugin-index/index.json -o pkgs/plugins.index.json
 $ ./scripts/lock-dsh-plugins.py           # regenerate after any catalog change
 $ ./scripts/lock-dsh-plugins.py --check   # structural drift; no network
 $ ./scripts/lock-dsh-plugins.py --check --online   # also refetch moving refs
