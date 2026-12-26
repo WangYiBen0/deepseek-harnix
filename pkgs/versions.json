@@ -355,6 +355,13 @@
       "commit": "e018ed8b99eca2bef24dcd5299146e4e9ab002c4",
       "srcHash": "sha256-leV/YSUoDpRkjWo26Qzrgwp1dEl1uUvaNdLqQ0Gs6ps=",
       "pnpmDepsHash": "sha256-H/Zn7G5JftRR2nVNnaHdBH67NSPlE149IUaHpLkx754="
+    },
+    {
+      "version": "0.4.0-alpha.2",
+      "rev": "dsh-v0.4.0-alpha.2",
+      "commit": "22f5e5ba5fe4990824a6d5101e75d752763d9ac0",
+      "srcHash": "sha256-PP/3THMcwUUTu/KqWxMeDKLhNqmHDzbDiqiIDcQFteY=",
+      "pnpmDepsHash": "sha256-NsJdcUyez25Xjg4t12noUw13K8PWqdZptPJ71rhzSWk="
     }
   ]
 }
