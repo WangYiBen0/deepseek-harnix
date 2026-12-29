@@ -154,6 +154,14 @@ stdenv.mkDerivation (finalAttrs: {
 
   env = {
     pnpm_config_reporter = "append-only";
+
+    # Upstream defaults to the `tsrs` TypeScript compiler off CI, but its
+    # bundled native binary is dynamically linked against the FHS loader
+    # (`/lib64/ld-linux-x86-64.so.2`), which does not exist in the Nix build
+    # sandbox, so `tsrs` dies with `execve ... ENOENT`. Select the official
+    # TypeScript 7 compiler instead — the same one upstream uses when
+    # `CI=true`; its Go binary is statically linked.
+    DSH_TYPESCRIPT_COMPILER = "typescript7";
   } // lib.optionalAttrs (checkedPluginList != []) {
     # Space-separated plugin store paths. A list attr would not survive as an
     # environment variable under __structuredAttrs, and plugin names are only
