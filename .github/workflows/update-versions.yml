@@ -52,7 +52,7 @@ jobs:
       # neither applies to this job. Inputs and outputs are unchanged.
       - name: Generate GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@v3.4.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
           app-id: ${{ vars.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
