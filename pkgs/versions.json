@@ -362,6 +362,34 @@
       "commit": "22f5e5ba5fe4990824a6d5101e75d752763d9ac0",
       "srcHash": "sha256-PP/3THMcwUUTu/KqWxMeDKLhNqmHDzbDiqiIDcQFteY=",
       "pnpmDepsHash": "sha256-NsJdcUyez25Xjg4t12noUw13K8PWqdZptPJ71rhzSWk="
+    },
+    {
+      "version": "0.4.0-alpha.3",
+      "rev": "dsh-v0.4.0-alpha.3",
+      "commit": "aea4633933c8dbe57e6f1dec92d368e28f117ce4",
+      "srcHash": "sha256-A0y22soczXB0ug6XR5e9OdheCuNUxcKc8P+bIN9HavA=",
+      "pnpmDepsHash": "sha256-NsJdcUyez25Xjg4t12noUw13K8PWqdZptPJ71rhzSWk="
+    },
+    {
+      "version": "0.4.0-rc.1",
+      "rev": "dsh-v0.4.0-rc.1",
+      "commit": "a27af8b2726eccfcbdbffc1c79b5100248bb81bc",
+      "srcHash": "sha256-HO3T8easFdaiG8zrJf/dmZuGf5qa2Pk217PfV0ykZkM=",
+      "pnpmDepsHash": "sha256-NsJdcUyez25Xjg4t12noUw13K8PWqdZptPJ71rhzSWk="
+    },
+    {
+      "version": "0.4.0-rc.2",
+      "rev": "dsh-v0.4.0-rc.2",
+      "commit": "29eacede0b60be1d4943f53ab40854d55a207ffd",
+      "srcHash": "sha256-Os/zf4XHwxvEPbFt1SPirwkK7Nph9mszn3M5+OfWH0U=",
+      "pnpmDepsHash": "sha256-NsJdcUyez25Xjg4t12noUw13K8PWqdZptPJ71rhzSWk="
+    },
+    {
+      "version": "0.4.1-alpha.1",
+      "rev": "dsh-v0.4.1-alpha.1",
+      "commit": "c66d0951286d8351e85186dc50d660ae2703ba4c",
+      "srcHash": "sha256-CJGnY/iV7zaXPyDHIei/RIueZC7FUpa/K+BJpgq0GSw=",
+      "pnpmDepsHash": "sha256-yPMtZ1i6g4PQlI87i4jZwiYg+r0H6F3XOtBQ7jALFyw="
     }
   ]
 }
