@@ -203,7 +203,7 @@
             };
             goodPlugin = set.mkDshPlugin {
               source = ../test/minimal-plugin;
-              dshVersionRange = ">=0.2.1-alpha.1 <0.4";
+              dshVersionRange = ">=0.2.1-alpha.1 <1.0";
             };
             blocked = builtins.tryEval ((set.withPlugins [ badPlugin ]).drvPath);
             # The same gate must hold for a bare `.override`, which never
